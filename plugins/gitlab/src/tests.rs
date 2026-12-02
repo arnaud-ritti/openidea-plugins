@@ -1874,16 +1874,28 @@ mod create_merge_request_tests {
         host
     }
 
-    fn answers(host: &MockHost, answers: &[Option<&[&str]>]) {
-        for answer in answers {
-            host.answer_next_prompt(*answer);
+    fn fill_panel(plugin: &mut GitLab, host: &MockHost, source: &str, target: &str, title: &str, desc: &str, draft: bool) {
+        plugin.render(NEW, None, &host.invocation()).unwrap();
+        for (key, value) in [
+            ("create-head", source),
+            ("create-base", target),
+            (create::TITLE_KEY, title),
+            (create::DESC_KEY, desc),
+            (create::DRAFT_KEY, match draft { true => "true", false => "false" }),
+        ] {
+            plugin.handle(NEW, ViewEvent::Field(key.into(), value.into()), &host.invocation()).unwrap();
         }
     }
 
-    const ALL: [Option<&[&str]>; 5] = [Some(&["feature"]), Some(&["develop"]), Some(&["Add parser"]), Some(&["Adds it"]), Some(&["yes"])];
+    fn submit(plugin: &mut GitLab, host: &MockHost) {
+        host.answer_next_prompt(Some(&["yes"]));
+        plugin.handle(NEW, ViewEvent::Button("create-submit".into()), &host.invocation()).unwrap();
+    }
 
-    fn create(host: &MockHost) {
-        GitLab::default().run_command("create-merge-request", &host.invocation(), None).unwrap();
+    fn create(host: &MockHost, title: &str, draft: bool) {
+        let mut plugin = GitLab::default();
+        fill_panel(&mut plugin, host, "feature", "develop", title, "Adds it", draft);
+        submit(&mut plugin, host);
     }
 
     fn created(host: &MockHost) -> Vec<Value> {
@@ -1897,9 +1909,7 @@ mod create_merge_request_tests {
     #[test]
     fn create_merge_request_asks_branches_title_description_and_draft() {
         let host = on_feature();
-        answers(&host, &ALL);
-
-        create(&host);
+        create(&host, "Add parser", true);
 
         let posts = created(&host);
         assert_eq!(posts.len(), 1);
@@ -1913,29 +1923,37 @@ mod create_merge_request_tests {
     #[test]
     fn a_title_already_marked_draft_is_not_prefixed_twice_and_no_draft_keeps_it_plain() {
         let host = on_feature();
-        answers(&host, &[ALL[0], ALL[1], Some(&["Draft: wip"]), ALL[3], ALL[4]]);
-        create(&host);
+        create(&host, "Draft: wip", true);
         let host2 = on_feature();
-        answers(&host2, &[ALL[0], ALL[1], ALL[2], ALL[3], None]);
-        create(&host2);
+        create(&host2, "Add parser", false);
 
         assert_eq!(created(&host)[0]["title"], "Draft: wip");
         assert_eq!(created(&host2)[0]["title"], "Add parser");
     }
 
     #[test]
-    fn dismissing_any_prompt_creates_nothing() {
-        for dismissed in 0..4 {
-            let host = on_feature();
-            let mut all = ALL;
-            all[dismissed] = None;
-            answers(&host, &all[..=dismissed]);
-
-            create(&host);
-
-            assert!(writes(&host).is_empty(), "prompt {dismissed}");
-            assert!(host.notifications().is_empty(), "prompt {dismissed}");
+    fn same_source_and_target_disables_create() {
+        let host = on_feature();
+        let mut plugin = GitLab::default();
+        plugin.render(NEW, None, &host.invocation()).unwrap();
+        for (key, value) in [("create-head", "main"), ("create-base", "main"), (create::TITLE_KEY, "Title")] {
+            plugin.handle(NEW, ViewEvent::Field(key.into(), value.into()), &host.invocation()).unwrap();
         }
+        let view = plugin.render(NEW, None, &host.invocation()).unwrap();
+
+        assert!(view.status.as_deref().is_some_and(|s| s.contains("Unable to create merge request from main to main")));
+        // Disabled buttons are stripped by ui_kit::actions::available, so it is gone, not greyed.
+        assert!(view.toolbar.iter().find(|b| b.id == "create-submit").is_none());
+        plugin.handle(NEW, ViewEvent::Button("create-submit".into()), &host.invocation()).unwrap();
+        assert!(created(&host).is_empty());
+    }
+
+    #[test]
+    fn create_command_opens_the_new_panel() {
+        let host = on_feature();
+        GitLab::default().run_command("create-merge-request", &host.invocation(), None).unwrap();
+
+        assert_eq!(host.revealed_views().last().map(String::as_str), Some(LIST));
     }
 
     #[test]
@@ -1959,10 +1977,11 @@ mod create_merge_request_tests {
             "POST" => Ok(HttpResponse { status: 409, headers: vec![], body: b"{}".to_vec() }),
             _ => gitlab(req),
         });
-        answers(&host, &ALL);
         host.answer_next_prompt(Some(&["yes"]));
-
-        create(&host);
+        host.answer_next_prompt(Some(&["yes"]));
+        let mut plugin = GitLab::default();
+        fill_panel(&mut plugin, &host, "feature", "develop", "Add parser", "Adds it", true);
+        plugin.handle(NEW, ViewEvent::Button("create-submit".into()), &host.invocation()).unwrap();
 
         assert_eq!(host.notifications()[0].title, "Merge request not created");
         assert_eq!(host.opened_urls(), ["https://gitlab.com/g/p/-/merge_requests/new?merge_request%5Bsource_branch%5D=feature"]);
@@ -1975,10 +1994,11 @@ mod create_merge_request_tests {
             "POST" => Ok(HttpResponse { status: 409, headers: vec![], body: b"{}".to_vec() }),
             _ => gitlab(req),
         });
-        answers(&host, &ALL);
+        host.answer_next_prompt(Some(&["yes"]));
         host.answer_next_prompt(None);
-
-        create(&host);
+        let mut plugin = GitLab::default();
+        fill_panel(&mut plugin, &host, "feature", "develop", "Add parser", "Adds it", true);
+        plugin.handle(NEW, ViewEvent::Button("create-submit".into()), &host.invocation()).unwrap();
 
         assert!(host.opened_urls().is_empty());
     }
@@ -1986,12 +2006,55 @@ mod create_merge_request_tests {
     #[test]
     fn an_empty_title_creates_nothing() {
         let host = on_feature();
-        answers(&host, &[ALL[0], ALL[1], Some(&["  "]), ALL[3], ALL[4]]);
+        let mut plugin = GitLab::default();
+        fill_panel(&mut plugin, &host, "feature", "develop", "  ", "Adds it", true);
+        submit(&mut plugin, &host);
 
-        let result = GitLab::default().run_command("create-merge-request", &host.invocation(), None);
-
-        assert!(result.is_err());
         assert!(created(&host).is_empty());
+    }
+
+    #[test]
+    fn more_menu_reaches_reviewers_labels_and_refresh() {
+        let host = on_feature();
+        let mut plugin = GitLab::default();
+        plugin.render(NEW, None, &host.invocation()).unwrap();
+        host.answer_next_prompt(Some(&["create-labels"]));
+        host.answer_next_prompt(Some(&["bug"]));
+        plugin.handle(NEW, ViewEvent::Button("create-more".into()), &host.invocation()).unwrap();
+        assert_eq!(create::get(create::LABELS_KEY), "bug");
+
+        host.answer_next_prompt(Some(&["refresh"]));
+        plugin.handle(NEW, ViewEvent::Button("create-more".into()), &host.invocation()).unwrap();
+        assert!(plugin.create.loaded_for.is_none());
+    }
+
+    #[test]
+    fn declining_the_create_confirm_creates_nothing() {
+        let host = on_feature();
+        host.answer_next_prompt(None);
+        let mut plugin = GitLab::default();
+        fill_panel(&mut plugin, &host, "feature", "develop", "Add parser", "Adds it", false);
+        plugin.handle(NEW, ViewEvent::Button("create-submit".into()), &host.invocation()).unwrap();
+
+        assert!(created(&host).is_empty());
+        assert!(host.notifications().is_empty());
+    }
+
+    #[test]
+    fn assignee_reviewers_and_labels_reach_the_request() {
+        let host = on_feature();
+        let mut plugin = GitLab::default();
+        fill_panel(&mut plugin, &host, "feature", "develop", "Add parser", "Adds it", false);
+        for (key, value) in [(create::ASSIGNEE_KEY, "ann"), (create::REVIEWERS_KEY, "bob"), (create::LABELS_KEY, "bug, ui")] {
+            plugin.handle(NEW, ViewEvent::Field(key.into(), value.into()), &host.invocation()).unwrap();
+        }
+        submit(&mut plugin, &host);
+
+        let posts = created(&host);
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0]["assignee_id"], 2);
+        assert_eq!(posts[0]["reviewer_ids"], serde_json::json!([3]));
+        assert_eq!(posts[0]["labels"], "bug,ui");
     }
 }
 
@@ -4605,7 +4668,7 @@ mod grouped_ui_parity_tests {
         let host=MockHost::install().with_capabilities(&["storage"]);host.set_project_root(None);
         let mut plugin=GitLab::default();
         let answer=send(&mut plugin,&host,LIST,json!({"op":"render"}));
-        assert_eq!(answer["model"]["viewTabs"].as_array().unwrap().len(),3);
+        assert_eq!(answer["model"]["viewTabs"].as_array().unwrap().len(),4);
         let answer=send(&mut plugin,&host,LIST,json!({"op":"select-view","target":PROJECTS}));
         assert_eq!(answer["model"]["activeView"],PROJECTS);
         let answer=send(&mut plugin,&host,PROJECTS,json!({"op":"event","event":{"kind":"button","key":"new-token"}}));

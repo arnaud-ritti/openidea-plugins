@@ -8,6 +8,7 @@ mod api;
 mod markdown;
 mod attributes;
 mod branch;
+mod create;
 mod fork_checkout;
 mod ci;
 mod ci_data;
@@ -43,6 +44,11 @@ fn refresh_mr_view(view: &str) {
 }
 
 const PROJECTS: &str = "gitlab-projects";
+const NEW: &str = "new-merge-request";
+/// The creation form keeps no selection; it only needs its own refresh.
+fn refresh_new_view() {
+    ui_kit::web::refresh_view(NEW, include_str!("ui_config.json"));
+}
 
 const FILTER_KEY: &str = "filter";
 /// Typed filters (author, reviewer, label, text) as a query-string fragment added to the quick filter's.
@@ -489,6 +495,7 @@ pub struct GitLab {
     /// The pipeline the first Cancel click was for; the second click cancels only that one, still selected.
     pipeline_confirm: Option<u64>,
     pipeline_status: Option<String>,
+    create: create::CreateState,
 }
 
 impl GitLab {
@@ -1643,7 +1650,16 @@ impl Plugin for GitLab {
             "open-pending-folder" => return repo::open_pending_folder(),
             "open-existing-merge-request-worktree" => return self.open_existing_worktree(ctx),
             "update-merge-request-branch" => return self.update_merge_request_branch(ctx),
-            "create-merge-request" => return self.create_merge_request(ctx),
+            "create-merge-request" => {
+                if !host::secret_is_set(api::token()) {
+                    return Err(NO_TOKEN.into());
+                }
+                let repo = gitlab_project(ctx)?;
+                window_repository(&repo, ctx)?;
+                self.ensure_view_owner(ctx)?;
+                ui_kit::web::reveal_view(NEW, include_str!("ui_config.json"))?;
+                return Ok(None);
+            }
             _ => return Err(Error::NotFound(format!("command {id}"))),
         }
 
@@ -1915,41 +1931,243 @@ impl GitLab {
         Ok(prompts::MrDefaults { title, sources, targets })
     }
 
-    fn create_merge_request(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
-        if !host::secret_is_set(api::token()) {
-            return Err(NO_TOKEN.into());
+    fn ensure_create_options(&mut self, ctx: &Invocation, repo: &Repo) -> Result<(), Error> {
+        if self.create.loaded_for.as_deref() == Some(repo.path.as_str()) {
+            return Ok(());
         }
+        let _task = host::begin_task("Loading merge request options", false);
+        let defaults = self.merge_request_defaults(ctx, repo)?;
+        let api = api::Project(&repo.path);
+        let members = api.members().unwrap_or_default();
+        let labels = api.labels().unwrap_or_default();
+        if create::get(create::SOURCE_KEY).is_empty() {
+            if let Some(first) = defaults.sources.first() {
+                let _ = storage::set(create::SOURCE_KEY, first);
+            }
+        }
+        if create::get(create::TARGET_KEY).is_empty() {
+            if let Some(first) = defaults.targets.first() {
+                let _ = storage::set(create::TARGET_KEY, first);
+            }
+        }
+        if create::get(create::TITLE_KEY).is_empty() && !defaults.title.is_empty() {
+            let _ = storage::set(create::TITLE_KEY, &defaults.title);
+        }
+        self.create.sources = defaults.sources;
+        self.create.targets = defaults.targets;
+        self.create.members = members;
+        self.create.labels = labels;
+        self.create.loaded_for = Some(repo.path.clone());
+        Ok(())
+    }
 
+    fn render_create(&mut self, ctx: &Invocation) -> Result<View, Error> {
+        let repo = gitlab_project(ctx)?;
+        if window_repository(&repo, ctx).is_err() {
+            return Ok(View::message("The selected merge request belongs to another workspace repository. Open its folder in its own window to run local git actions."));
+        }
+        self.ensure_create_options(ctx, &repo)?;
+        // Keep Choice values valid after a reload.
+        let source = create::get(create::SOURCE_KEY);
+        let target = create::get(create::TARGET_KEY);
+        if !source.is_empty() && !self.create.sources.contains(&source) {
+            let _ = storage::delete(create::SOURCE_KEY);
+        }
+        if !target.is_empty() && !self.create.targets.contains(&target) {
+            let _ = storage::delete(create::TARGET_KEY);
+        }
+        let source = create::get(create::SOURCE_KEY);
+        let target = create::get(create::TARGET_KEY);
+        let title = create::get(create::TITLE_KEY);
+        let invalid = create::validation(&source, &target, &title);
+
+        let mut view = View::new(Body::Form(create::fields(&self.create)))
+            .button(Button::new("create-submit", "Create Merge Request").icon("github-pr-open").enabled(invalid.is_none()))
+            .button(Button::new("create-more", "More…").icon("more"));
+        let summary = format!("New merge request in {}", repo.path);
+        if let Some(error) = invalid {
+            return Ok(view.status(&format!("{error} · {summary}")));
+        }
+        Ok(match create::get(create::STATUS_KEY).is_empty() {
+            true => view.status(&summary),
+            false => view.status(&format!("{} · {summary}", create::get(create::STATUS_KEY))),
+        })
+    }
+
+    fn handle_create(&mut self, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+        match event {
+            ViewEvent::Field(key, value) => {
+                match key.as_str() {
+                    "create-base" => storage::set(create::TARGET_KEY, value.trim())?,
+                    "create-head" => storage::set(create::SOURCE_KEY, value.trim())?,
+                    _ => create::save_field(&key, &value)?,
+                }
+                let _ = create::set_status("");
+                refresh_new_view();
+                return Ok(());
+            }
+            ViewEvent::Button(id) => match id.as_str() {
+                "refresh" => {
+                    self.create.reset();
+                    let _ = create::set_status("");
+                    refresh_new_view();
+                    return Ok(());
+                }
+                "create-reviewers" => return self.pick_create_reviewers(ctx),
+                "create-labels" => return self.pick_create_labels(ctx),
+                "create-more" => return self.pick_create_more(ctx),
+                "create-open-gitlab" => {
+                    let repo = gitlab_project(ctx)?;
+                    let source = create::get(create::SOURCE_KEY);
+                    host::open_url(&api::new_merge_request_url(&repo.path, &source))?;
+                    return Ok(());
+                }
+                "create-submit" => return self.submit_create(ctx),
+                _ => return Ok(()),
+            },
+            _ => return Ok(()),
+        }
+    }
+
+    fn pick_create_more(&mut self, ctx: &Invocation) -> Result<(), Error> {
+        let actions =
+            [("create-reviewers", "Reviewers…"), ("create-labels", "Labels…"), ("create-open-gitlab", "Open on GitLab"), ("refresh", "Refresh")];
+        let items: Vec<PickItem> = actions.iter().map(|(id, label)| PickItem::new(id, label)).collect();
+        let Some(chosen) = host::pick("More create actions", &items)? else {
+            return Ok(());
+        };
+        if !actions.iter().any(|(id, _)| *id == chosen) {
+            return Err(Error::Stale);
+        }
+        self.handle_create(ViewEvent::Button(chosen), ctx)
+    }
+
+    fn pick_create_reviewers(&mut self, ctx: &Invocation) -> Result<(), Error> {
+        let repo = gitlab_project(ctx)?;
+        self.ensure_create_options(ctx, &repo)?;
+        if self.create.members.is_empty() {
+            return Err("The project has no members to review.".into());
+        }
+        let current = create::get(create::REVIEWERS_KEY);
+        let items: Vec<PickItem> = self.create.members.iter().map(|u| PickItem::new(&u.username, &u.username)).collect();
+        let Some(picked) = host::pick_many(&format!("Reviewers (replaces: {})", match current.is_empty() { true => "none", false => &current }), &items)? else {
+            return Ok(());
+        };
+        create::save_field(create::REVIEWERS_KEY, &picked.join(","))?;
+        refresh_new_view();
+        Ok(())
+    }
+
+    fn pick_create_labels(&mut self, ctx: &Invocation) -> Result<(), Error> {
+        let repo = gitlab_project(ctx)?;
+        self.ensure_create_options(ctx, &repo)?;
+        if self.create.labels.is_empty() {
+            return Err("The project has no labels.".into());
+        }
+        let current = create::get(create::LABELS_KEY);
+        let items: Vec<PickItem> = self.create.labels.iter().map(|name| PickItem::new(name, name)).collect();
+        let Some(picked) = host::pick_many(&format!("Labels (replaces: {})", match current.is_empty() { true => "none", false => &current }), &items)? else {
+            return Ok(());
+        };
+        create::save_field(create::LABELS_KEY, &picked.join(","))?;
+        refresh_new_view();
+        Ok(())
+    }
+
+    fn submit_create(&mut self, ctx: &Invocation) -> Result<(), Error> {
         let repo = gitlab_project(ctx)?;
         window_repository(&repo, ctx)?;
-        let defaults = {
-            let _task = host::begin_task("Loading branches", false);
-            self.merge_request_defaults(ctx, &repo)?
-        };
-        let Some(answers) = prompts::ask_new_merge_request(&defaults)? else {
-            return Ok(None);
-        };
-
-        let source = answers.source.clone();
+        self.ensure_create_options(ctx, &repo)?;
+        let source = create::get(create::SOURCE_KEY);
+        let target = create::get(create::TARGET_KEY);
+        let title = create::get(create::TITLE_KEY);
+        if let Some(error) = create::validation(&source, &target, &title) {
+            create::set_status(&error)?;
+            refresh_new_view();
+            return Ok(());
+        }
+        let desc = create::get(create::DESC_KEY);
+        let squash = create::get_bool(create::SQUASH_KEY, false);
+        let remove = create::get_bool(create::REMOVE_KEY, true);
+        let draft = create::get_bool(create::DRAFT_KEY, false);
+        let assignee_name = create::get(create::ASSIGNEE_KEY);
+        let reviewers_name = create::get(create::REVIEWERS_KEY);
+        let labels_name = create::get(create::LABELS_KEY);
+        let mut people: Vec<String> = Vec::new();
+        if !assignee_name.is_empty() {
+            people.push(format!("Assignee: {assignee_name}"));
+        }
+        if !reviewers_name.is_empty() {
+            people.push(format!("Reviewers: {reviewers_name}"));
+        }
+        if !labels_name.is_empty() {
+            people.push(format!("Labels: {labels_name}"));
+        }
+        let mut flags: Vec<&str> = Vec::new();
+        if draft {
+            flags.push("draft");
+        }
+        if squash {
+            flags.push("squash");
+        }
+        if remove {
+            flags.push("delete branch");
+        }
+        if !flags.is_empty() {
+            people.push(flags.join(", "));
+        }
+        let mut body = title.trim().to_owned();
+        if !people.is_empty() {
+            body.push('\n');
+            body.push_str(&people.join(" · "));
+        }
+        if !host::confirm(&format!("Create merge request from {source} into {target}?"), &body)? {
+            return Ok(());
+        }
+        let request = create::into_request(&create::CreateInput {
+            source: &source,
+            target: &target,
+            title: &title,
+            desc: &desc,
+            squash,
+            remove,
+            draft,
+            assignee: create::assignee_id(&self.create.members, &create::get(create::ASSIGNEE_KEY)),
+            reviewers: create::reviewer_ids(&self.create.members, &create::get(create::REVIEWERS_KEY)),
+            labels: create::label_list(&create::get(create::LABELS_KEY)),
+        })?;
         let created = {
             let _task = host::begin_task("Creating merge request", false);
-            api::Project(&repo.path).create_merge_request(&answers.into_request()?)
+            api::Project(&repo.path).create_merge_request(&request)
         };
         match created {
             Ok(mr) => {
                 host::notify(NotificationLevel::Info, "Merge request created", &format!("!{} {}\n{}", mr.iid, mr.title, mr.web_url));
                 self.loaded = None;
+                let _ = storage::delete(create::TITLE_KEY);
+                let _ = storage::delete(create::DESC_KEY);
+                let _ = create::set_status("");
+                let scope = selection_scope(&repo);
+                let _ = storage::set(SELECTED_SCOPE_KEY, &scope);
+                let _ = storage::set(SELECTED_KEY, &mr.iid.to_string());
+                let _ = host::set_context("mrSelected", true);
+                self.select_merge_request(mr.iid)?;
+                self.set_section(Section::Overview)?;
+                refresh_new_view();
                 refresh_mr_view(LIST);
+                ui_kit::web::reveal_view(DETAILS, include_str!("ui_config.json"))?;
             }
             Err(error) => {
-                host::notify(NotificationLevel::Error, "Merge request not created", &error.to_string());
+                let message = error.to_string();
+                host::notify(NotificationLevel::Error, "Merge request not created", &message);
+                create::set_status(&message)?;
+                refresh_new_view();
                 if host::confirm("Create Merge Request", "Open on GitLab?")? {
                     host::open_url(&api::new_merge_request_url(&repo.path, &source))?;
                 }
             }
         }
-
-        Ok(None)
+        Ok(())
     }
 
     /// The picked commit while it belongs to the selected merge request and the view is on.
@@ -2401,7 +2619,7 @@ impl Views for GitLab {
                 return Ok(View::message(NO_TOKEN).button(Button::new("new-token", "Create Access Token").icon("external-link")));
             }
 
-            if matches!(view, LIST | DETAILS) {
+            if matches!(view, LIST | DETAILS | NEW) {
                 if let Err(error) = self.ensure_view_owner(ctx) { return Ok(self.unavailable(error, ctx)); }
             }
 
@@ -2409,6 +2627,7 @@ impl Views for GitLab {
                 LIST => self.render_list(ctx),
                 DETAILS => self.render_section(ctx),
                 PROJECTS => self.render_projects(ctx),
+                NEW => self.render_create(ctx),
                 _ => return Err(Error::NotFound(format!("view {view}"))),
             };
 
@@ -2440,7 +2659,7 @@ impl Views for GitLab {
         if matches!(&event, ViewEvent::Button(id) if id == "share-project") {
             return self.run_command("share-project", ctx, None).map(|_| ());
         }
-        if matches!(view, LIST | DETAILS) && let Err(error) = self.ensure_view_owner(ctx) {
+        if matches!(view, LIST | DETAILS | NEW) && let Err(error) = self.ensure_view_owner(ctx) {
             // Refresh and Repository are the way out of an unresolved repository in an open project; everything else needs one.
             return match &event {
                 ViewEvent::Button(id) if (id == "refresh" || id == "repo") && ctx.project().is_some() => self.handle_list(event, ctx),
@@ -2453,6 +2672,7 @@ impl Views for GitLab {
             LIST => self.handle_list(event, ctx),
             DETAILS => self.handle_section(event, ctx),
             PROJECTS => self.handle_projects(event, ctx),
+            NEW => self.handle_create(event, ctx),
             _ => Ok(()),
         }
     }

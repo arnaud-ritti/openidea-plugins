@@ -132,9 +132,9 @@ When a review thread has a suggestion block (` ```suggestion:-N+M `) on a line o
 
 ### Create merge requests, snippets and projects
 
-These ask a few questions in a row instead of opening a window.
+These ask a few questions in a row instead of opening a window, except creating a merge request, which opens the **New Merge Request** tab.
 
-- **GitLab: Create Merge Request** asks for the source branch (local branches, current first), the target branch (project branches, default first), the title (the last commit subject), a one-line description and draft or not. Dismissing any of the first four prompts creates nothing. If GitLab refuses, a notification offers to open the new-MR page on GitLab. Set assignee, reviewers, labels and milestone afterwards with **GitLab: Edit Merge Request**.
+- **GitLab: Create Merge Request** opens the **New Merge Request** tab: source branch (local branches, current first), target branch (project branches, default first), title (the last commit subject), description, assignee, reviewers, labels, **Squash commits**, **Delete source branch** and draft. Same branch twice disables **Create Merge Request** with *Unable to create merge request from X to Y*. Pressing it asks to confirm the summary with OK/Cancel. If GitLab refuses, a notification offers to open the new-MR page on GitLab. Set the milestone afterwards with **GitLab: Edit Merge Request**.
 - **GitLab: Create Snippet** uses the focused file or its selection, or the files selected in the Project view. It asks for the title, the visibility (public needs a confirm) and more project files, one path per prompt until an empty answer. Dismissing any prompt creates nothing. The URL is copied and shown.
 - **GitLab: Share Project** asks for the name and visibility. When the project has no git repository or no GitLab remote, the tool window offers it as **Share Project on GitLab…**. It creates the project in your namespace, adds it as `origin` (or `gitlab` if `origin` exists) and runs `git push -u` in a terminal. A repository without a commit is initialised and committed after a confirm that lists the files. Files that look secret (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`) are refused.
 
@@ -200,7 +200,7 @@ Find them in Search Everywhere › Actions (⇧⇧) under **GitLab**; bind keys 
 | **GitLab: Copy Link** | Copies the same link; in the Project view, the selected file or folder's link. | Editor and Project view context |
 | **GitLab: Edit Merge Request** | Picks labels, assignees, reviewers, milestone and title from the project's lists. | Details button **Edit Labels, People, Milestone…** |
 | **GitLab: Create Snippet** | Creates a snippet from the selection, the file or the selected files. | Editor, editor tab and Project view context |
-| **GitLab: Create Merge Request** | Asks for branches, title, description and draft, then creates the merge request. | Tools |
+| **GitLab: Create Merge Request** | Opens the **New Merge Request** tab (branches, title, description, assignee, reviewers, labels, squash, branch deletion, draft), then creates the merge request. | Tools |
 | **GitLab: Share Project** | Creates a GitLab project and pushes this repository to it. Needs a commit, a checked-out branch and no GitLab remote yet. | Tool window button, when there is no GitLab remote |
 | **GitLab: Show Current Branch's Merge Request** | Selects the current branch's merge request (also in the status bar item's menu). | — |
 | **GitLab: Open Merge Request in Worktree** | Adds a detached worktree for the merge request in a sibling folder. | — |
@@ -281,7 +281,7 @@ More: [repository troubleshooting](../../README.md#troubleshooting).
 - Line comments, replies, resolving and Viewed in **Changes** need scripts, which the desktop IDE currently blocks in plugin pages. Comment from **Overview** or on GitLab instead. Viewed also works in **Files**.
 - Threads in the editor don't move with unsaved edits.
 - No `@mention` completion or attachments in notes. GitLab custom emoji, math and server-side markup extensions are not rendered.
-- The prompts have no user, label or milestone pickers, no file chooser and no file tree. Extra snippet files are typed as paths.
+- The snippet and share prompts have no user, label or milestone pickers, no file chooser and no file tree. Extra snippet files are typed as paths. The **New Merge Request** tab has no milestone picker.
 - Branch names, refs and paths must use `[A-Za-z0-9._/@+-]`. Project paths over 64 characters can't be cloned.
 - Pipelines have no live log in the plugin (use glab) and no manual job play.
 - CI files: only the four checks listed. No schema validation. Remote, project, template and component includes are not followed. Keyword lists date from November 2026 and may miss newer names.
