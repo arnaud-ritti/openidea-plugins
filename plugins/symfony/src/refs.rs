@@ -336,7 +336,12 @@ pub fn reference_at(language: &str, text: &str, at: usize) -> Option<Reference> 
         if !crate::twig::code_regions(text).iter().any(|range|range.start<=at && at<=range.end) {return None;}
         return block_tag_at(text,at).map(|(start,end)|Reference{kind:Kind::Block,start,end});
     }
-    if let Some((start, end)) = crate::index::tag_slot_at(language, text, at) {
+    reference_at_with_tags(language, text, at, &crate::index::tag_slots(language, text))
+}
+
+fn reference_at_with_tags(language: &str, text: &str, at: usize, tags: &[(usize, usize)]) -> Option<Reference> {
+    let next = tags.partition_point(|&(_, end)| end < at);
+    if let Some(&(start, end)) = tags.get(next) && start <= at {
         return Some(Reference { kind: Kind::Tag, start, end });
     }
 
@@ -496,6 +501,7 @@ pub fn references(language: &str, text: &str) -> Vec<Reference> {
         return crate::twig::code_literals(text).iter().filter(|literal|literal.closed && literal.construct_closed).filter_map(|literal|twig_literal_reference(text,literal)).collect();
     }
     let mut found = Vec::new();
+    let mut tags = None;
     let bytes = text.as_bytes();
     let mut i = 0;
 
@@ -512,7 +518,12 @@ pub fn references(language: &str, text: &str) -> Vec<Reference> {
         }
 
         let opening = literal_at(language, text, i + 1).is_some_and(|(start, _, _)| start == i + 1);
-        let reference = opening.then(|| reference_at(language, text, i + 1)).flatten();
+        if !opening {
+            i += 1;
+            continue;
+        }
+        let slots = tags.get_or_insert_with(|| crate::index::tag_slots(language, text));
+        let reference = reference_at_with_tags(language, text, i + 1, slots);
         match reference {
             Some(reference) if reference.end >= reference.start => {
                 i = reference.end + 1;
@@ -704,6 +715,26 @@ mod tests {
         let text = "<?php\n$this->render('a.html.twig', ['x' => 'y']);\n$this->generateUrl(\"home\");\n";
         let found: Vec<_> = references("php", text).into_iter().map(|r| (r.kind, &text[r.start..r.end])).collect();
         assert_eq!(found, [(Kind::Template, "a.html.twig"), (Kind::Route, "home")]);
+    }
+
+    #[test]
+    fn scans_service_tags_once_per_document() {
+        let yaml = "data: ['one', 'two']\nservices:\n  example:\n    tags: ['app.first', { name: 'app.second' }]\n    arguments: ['@mailer']";
+        let xml = r#"<service id="example">
+            <tag name="app.first"/><tag name="app.second"/>
+            <argument type="service" id="mailer"/>
+        </service>"#;
+
+        for (language, text) in [("yaml", yaml), ("xml", xml)] {
+            let before = crate::index::TAG_SCANS.get();
+            let found: Vec<_> = references(language, text)
+                .into_iter()
+                .map(|r| (r.kind, &text[r.start..r.end]))
+                .collect();
+
+            assert_eq!(crate::index::TAG_SCANS.get() - before, 1, "{language} tag scans");
+            assert_eq!(found, [(Kind::Tag, "app.first"), (Kind::Tag, "app.second"), (Kind::Service, "mailer")]);
+        }
     }
 
     #[test]
