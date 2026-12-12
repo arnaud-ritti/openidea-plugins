@@ -1605,7 +1605,7 @@ impl Plugin for GitLab {
         self.ensure_account()?;
         api::begin_budget();
         match id {
-            "new-token" => host::open_url(&api::new_token_url())?,
+            "new-token" => api::open_token_page()?,
             "open-in-browser" => match arg.filter(|url| self.is_branch_link(url)) {
                 Some(url) => host::open_url(url)?,
                 None => host::open_url(&current_link(ctx)?)?,
@@ -2435,7 +2435,7 @@ impl Views for GitLab {
             return Ok(());
         }
         if matches!(&event, ViewEvent::Button(id) if id == "new-token") {
-            return host::open_url(&api::new_token_url());
+            return api::open_token_page();
         }
         if matches!(&event, ViewEvent::Button(id) if id == "share-project") {
             return self.run_command("share-project", ctx, None).map(|_| ());

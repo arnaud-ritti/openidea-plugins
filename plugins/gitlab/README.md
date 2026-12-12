@@ -258,7 +258,8 @@ The token is added to requests by the IDE; the plugin never reads it ([how token
 | "Enter a GitLab personal access token…" | Run **GitLab: Create Access Token**, then paste the token in Settings › Plugins › GitLab. |
 | "GitLab rejected the access token." (401) | The token is wrong, expired or missing `api` / `read_user`. Make a new one. Check **GitLab.com account slot** points at the token you set. |
 | "The repository has no remote on the configured GitLab server…" | Click **Share Project on GitLab…** to publish it, add a remote on your GitLab server, or set **GitLab server** to match your remote. Plain-HTTP servers aren't supported. |
-| A self-hosted server isn't used | The value must be an HTTPS URL; an invalid value falls back to gitlab.com. Approve the host when asked (revocable in Settings › Plugins). |
+| A self-hosted server isn't used | The value must be an HTTPS URL; anything else is reported as an error, and nothing falls back to gitlab.com. Approve the host when asked (revocable in Settings › Plugins). |
+| "GitLab server must be a valid HTTPS URL…" | Set **GitLab server** to the HTTPS URL of a self-hosted server, or clear it to use gitlab.com. Plain HTTP and other values are refused. |
 | "Checking out a branch needs the process:git permission. Allow it in Settings › Plugins › GitLab." (or "Adding a worktree needs…") | Allow `process:git`. |
 | "… needs GitLab CLI glab 1.x (found …)" | Install glab 1.x, sign in with `glab auth login`, and allow `process:glab`. |
 | "The commit list is off" / "The pipeline view is off" | Turn on `commitsView` / `pipelineView` in Settings › Plugins › GitLab. |
