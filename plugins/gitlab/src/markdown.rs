@@ -89,6 +89,75 @@ fn decorate(text: &str) -> Option<String> {
     }
     changed.then_some(out)
 }
+/// `raw` HTML without its comments; `in_comment` carries an unclosed `<!--` to the next piece.
+/// `None` when nothing is left.
+fn comment_free(raw: &str, in_comment: &mut bool) -> Option<String> {
+    let mut kept = String::new();
+    let mut rest = raw;
+    loop {
+        if *in_comment {
+            match rest.find("-->") {
+                Some(end) => {
+                    rest = &rest[end + 3..];
+                    *in_comment = false;
+                }
+                None => break,
+            }
+        }
+        match rest.find("<!--") {
+            Some(start) => {
+                kept.push_str(&rest[..start]);
+                rest = &rest[start + 4..];
+                *in_comment = true;
+            }
+            None => {
+                kept.push_str(rest);
+                break;
+            }
+        }
+    }
+    Some(kept).filter(|kept| !kept.trim().is_empty())
+}
+
+/// The first line of `text` a reader would see, for titles and previews: HTML comments (bots put
+/// hidden metadata there) and tags are dropped, heading, quote and list markers are trimmed, and
+/// lines left empty (a comment, `<details>`, a rule) are skipped.
+pub(crate) fn preview_line(text: &str) -> String {
+    let mut visible = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<!--") {
+        visible.push_str(&rest[..start]);
+        rest = match rest[start + 4..].find("-->") {
+            Some(end) => &rest[start + 4 + end + 3..],
+            None => "",
+        };
+    }
+    visible.push_str(rest);
+
+    visible
+        .lines()
+        .map(|line| {
+            let mut plain = String::with_capacity(line.len());
+            let mut in_tag = false;
+            for (i, c) in line.char_indices() {
+                match c {
+                    // Only `<letter`, `</` or `<!` opens a tag: `a < b` and `<-` stay text.
+                    '<' if !in_tag && line[i + 1..].starts_with(|n: char| n.is_ascii_alphabetic() || n == '/' || n == '!') => in_tag = true,
+                    '>' if in_tag => in_tag = false,
+                    _ if !in_tag => plain.push(c),
+                    _ => {}
+                }
+            }
+            let plain = plain.trim();
+            let plain = plain.trim_start_matches('#').trim_start();
+            let plain = plain.trim_start_matches('>').trim_start();
+            let plain = plain.strip_prefix("- ").or_else(|| plain.strip_prefix("* ")).unwrap_or(plain);
+            plain.trim().to_owned()
+        })
+        .find(|line| !line.is_empty() && !line.chars().all(|c| matches!(c, '-' | '*' | '_' | '=' | '`' | ' ')))
+        .unwrap_or_default()
+}
+
 pub(crate) fn fragment(text: &str, base: &str) -> String {
     let truncated = text.len() > MAX_INPUT;
     let limit = if truncated {
@@ -104,8 +173,13 @@ pub(crate) fn fragment(text: &str, base: &str) -> String {
     let mut links = Vec::new();
     let mut in_code = false;
     let mut is_math = false;
+    // HTML comments are hidden metadata (review bots put JSON there): dropped, also across the lines of a block.
+    let mut in_comment = false;
     let parser=Parser::new_ext(text,Options::ENABLE_MATH|Options::ENABLE_TABLES|Options::ENABLE_STRIKETHROUGH|Options::ENABLE_TASKLISTS).map(|event|match event{
-        Event::Html(raw)|Event::InlineHtml(raw)=>Event::Text(raw),
+        Event::Html(raw)|Event::InlineHtml(raw)=>match comment_free(&raw, &mut in_comment) {
+            Some(text) => Event::Text(text.into()),
+            None => Event::Text("".into()),
+        },
         Event::Start(Tag::Image{..})=>Event::Text("[Image: ".into()),Event::End(TagEnd::Image)=>Event::Text("]".into()),
         Event::Start(Tag::Link{dest_url,..})=>{let safe=link(&dest_url,base);links.push(safe.is_some());match safe{Some(url)=>Event::Html(format!("<a href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\" data-markdown-url=\"{}\">",escape(&url),escape(&url)).into()),None=>Event::Text("".into())}},
         Event::End(TagEnd::Link)=>if links.pop()==Some(true){Event::Html("</a>".into())}else{Event::Text("".into())},
@@ -228,5 +302,32 @@ mod tests {
         let html = fragment(&"😀".repeat(100000), "https://gitlab.com/");
         assert!(html.contains("truncated"));
         assert!(html.len() < 800000);
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::preview_line;
+
+    #[test]
+    fn hidden_comments_and_markup_never_become_the_title() {
+        let bot = "<!-- review-bot-comment {\"id\": \"BUG_example-0001\"} -->\n\n**Possible null dereference** in `parse`\n\nDetails…";
+        assert_eq!(preview_line(bot), "**Possible null dereference** in `parse`");
+        assert_eq!(preview_line("<!--\nmulti\nline\n-->\nReal text"), "Real text");
+        assert_eq!(preview_line("<!-- never closed\nhidden"), "");
+        assert_eq!(preview_line("<details>\n<summary>Show the log</summary>\n\nlog"), "Show the log");
+        assert_eq!(preview_line("### Heading\nbody"), "Heading");
+        assert_eq!(preview_line("---\n> quoted reply"), "quoted reply");
+        assert_eq!(preview_line("Why is a < b here? <- this"), "Why is a < b here? <- this");
+        assert_eq!(preview_line("plain first line\nsecond"), "plain first line");
+    }
+
+    #[test]
+    fn rendered_comments_drop_html_comments_but_keep_other_markup_as_text() {
+        let html = super::fragment("<!-- review-bot-comment {\"id\": \"BUG_example-0001\"} -->\n\nVisible **text** <b>raw</b>", "https://gitlab.example.com/g/p");
+        assert!(!html.contains("review-bot-comment"), "{html}");
+        assert!(html.contains("Visible") && html.contains("&lt;b&gt;raw"), "{html}");
+        let multi = super::fragment("<!--\nhidden\n-->\nshown", "https://gitlab.example.com/g/p");
+        assert!(!multi.contains("hidden") && multi.contains("shown"), "{multi}");
     }
 }

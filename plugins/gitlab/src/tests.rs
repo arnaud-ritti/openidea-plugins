@@ -4985,3 +4985,25 @@ mod workspace_selector {
         assert_eq!(workspace::repositories(&project, "/project").len(), 1, "the window's repository left GitLab");
     }
 }
+
+/// Bot reviewers put hidden metadata in an HTML comment on the first line; the list shows the text.
+#[test]
+fn thread_titles_skip_html_comments() {
+    let host = setup();
+    host.on_fetch(|req| {
+        if req.url.contains("/discussions") {
+            return ok(r#"[{"id": "d9", "notes": [
+                {"id": 91, "body": "<!-- review-bot-comment {\"id\": \"BUG_example-0001\"} -->\n\nPossible null dereference in parse", "author": {"username": "review-bot"}, "created_at": "2026-01-02", "resolvable": true, "resolved": false,
+                 "position": {"new_path": "src/a.rs", "new_line": 4}}]}]"#);
+        }
+        gitlab(req)
+    });
+    let mut plugin = GitLab::default();
+    plugin.render(LIST, None, &host.invocation()).unwrap();
+    plugin.handle(LIST, ViewEvent::Expand("mr:7".into()), &host.invocation()).unwrap();
+    let view = plugin.render(LIST, None, &host.invocation()).unwrap();
+    let Body::Tree(items) = &view.body else { panic!("{view:?}") };
+    let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+    assert!(labels.contains(&"Possible null dereference in parse"), "{labels:?}");
+    assert!(!labels.iter().any(|label| label.contains("<!--")), "{labels:?}");
+}

@@ -126,7 +126,7 @@ impl Capture {
                         ""
                     }
                     .into(),
-                    bounded(n.body.lines().next().unwrap_or(""), 160),
+                    bounded(&crate::markdown::preview_line(&n.body), 160),
                 ];
                 rows.push(Row {
                     key: String::new(),

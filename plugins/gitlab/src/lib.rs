@@ -252,6 +252,11 @@ fn first_line(text: &str) -> String {
     format!("{}…", line.chars().take(79).collect::<String>())
 }
 
+/// The title of a comment (Markdown): its first visible line, without HTML comments or tags.
+fn note_line(body: &str) -> String {
+    first_line(&markdown::preview_line(body))
+}
+
 /// `words_like_this` as "Words like this".
 fn sentence(words: &str) -> String {
     let words = words.replace('_', " ");
@@ -656,7 +661,7 @@ impl GitLab {
             if d.is_system() {
                 if show_events {
                     let key = format!("e:{}:n{}", mr.iid, first.id);
-                    let label = format!("{} {}", first.author.username, first_line(&first.body));
+                    let label = format!("{} {}", first.author.username, note_line(&first.body));
                     let item = TreeItem::new(&key, &label).parent(parent).icon("history").detail(date(&first.created_at));
                     entries.push((&first.created_at, vec![item]));
                 }
@@ -680,7 +685,7 @@ impl GitLab {
             }
 
             let icon = if d.resolvable() && d.resolved() { "green-checkmark" } else { "review-comment" };
-            let mut item = TreeItem::new(&thread_key, &first_line(&first.body)).parent(parent).icon(icon).detail(&detail.join(" · "));
+            let mut item = TreeItem::new(&thread_key, &note_line(&first.body)).parent(parent).icon(icon).detail(&detail.join(" · "));
             if d.notes.len() > 1 {
                 item = item.expandable(self.open_threads.contains(&thread_key));
             }
@@ -689,7 +694,7 @@ impl GitLab {
             for n in &d.notes[1..] {
                 let note_key = format!("n:{}:{}:{}", mr.iid, d.id, n.id);
                 items.push(
-                    TreeItem::new(&note_key, &first_line(&n.body)).parent(&thread_key).icon("review-comment").detail(&n.author.username),
+                    TreeItem::new(&note_key, &note_line(&n.body)).parent(&thread_key).icon("review-comment").detail(&n.author.username),
                 );
             }
             entries.push((&first.created_at, items));
@@ -1390,7 +1395,7 @@ fn details_fields(details: &Details, thread: Option<&Discussion>, comment: Strin
 
     if let Some(thread) = thread {
         let first = &thread.notes[0];
-        let note = format!("{}: {}", first.author.username, first_line(&first.body));
+        let note = format!("{}: {}", first.author.username, note_line(&first.body));
         fields.push(Field::new("replying-to", "Replying to", FieldValue::readonly_text(&note, false)));
     }
 
