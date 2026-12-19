@@ -324,13 +324,24 @@ fn encode_segments(revision: &str) -> String {
     revision.split('/').map(encode).collect::<Vec<_>>().join("/")
 }
 
-/// `group/sub/name` of a remote on the configured server (`https://`, `ssh://` or `git@host:path`).
-pub fn project_path(remote: &str) -> Option<String> {
+/// The host and path of a remote URL (`https://`, `ssh://` or `git@host:path`).
+fn remote_parts(remote: &str) -> Option<(&str, &str)> {
     let (authority, path) = match remote.split_once("://") {
         Some((_, rest)) => rest.split_once('/')?,
         None => remote.split_once(':')?,
     };
     let host = authority.rsplit('@').next()?.split(':').next()?;
+    Some((host, path)).filter(|(host, _)| !host.is_empty())
+}
+
+/// The host of a remote URL, lowercased.
+pub fn remote_host(remote: &str) -> Option<String> {
+    remote_parts(remote).map(|(host, _)| host.to_ascii_lowercase())
+}
+
+/// `group/sub/name` of a remote on the configured server (`https://`, `ssh://` or `git@host:path`).
+pub fn project_path(remote: &str) -> Option<String> {
+    let (host, path) = remote_parts(remote)?;
     if !host.eq_ignore_ascii_case(&server_host()) {
         return None;
     }

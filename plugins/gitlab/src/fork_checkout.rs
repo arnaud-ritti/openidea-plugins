@@ -26,7 +26,7 @@ fn clean(ctx: &Invocation, root: &str) -> Result<(), Error> {
 }
 impl GitLab {
     pub(crate) fn checkout_source_cli(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
-        if !host::secret_is_set(api::token()) { return Err(NO_TOKEN.into()); }
+        if !host::secret_is_set(api::token()) { return Err(no_token().into()); }
         let repo = gitlab_project(ctx)?;
         let iid = self.checked_selection(&repo, ctx)?;
         let before = self.checked_merge_request(&repo, ctx, iid)?;
