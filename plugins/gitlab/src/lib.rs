@@ -212,7 +212,7 @@ fn file_repository(ctx: &Invocation, path: &str) -> Result<Repo, Error> {
 
 /// Whether `repo` is the repository the window itself has open (local `git` runs there).
 fn is_window_repository(repo: &Repo, ctx: &Invocation) -> bool {
-    ctx.project().is_some_and(|project| project.vcs_status().is_ok_and(|status| status.is_some_and(|status| workspace::same_root(&status.root, &repo.status.root))))
+    ctx.project().is_some_and(|project| workspace::status(&project).is_ok_and(|status| status.is_some_and(|status| workspace::same_root(&status.root, &repo.status.root))))
 }
 
 /// Local `git` actions run in the window's repository; a picked workspace repository needs its own window.
@@ -460,6 +460,9 @@ pub struct GitLab {
     anchor: Option<String>,
     status: Option<String>,
     branch: Option<BranchReview>,
+    /// When the current branch's merge request was last looked up from an event, and why it failed.
+    branch_attempt: Option<u64>,
+    branch_error: Option<String>,
     default_branches: BTreeMap<String, String>,
     /// Files this plugin published review threads for.
     published: BTreeSet<String>,
@@ -775,19 +778,25 @@ impl GitLab {
         match event {
             ViewEvent::Button(id) if id == "refresh" => {
                 self.reset();
+                workspace::forget_status();
                 workspace::forget();
                 refresh_mr_view(DETAILS);
             }
             ViewEvent::Button(id) if id == "repo" => {
                 let project = ctx.project().ok_or("No project is open.")?;
                 let root = project.root()?;
-                workspace::forget();
+                workspace::forget_status();
+                {
+                    // Lists the repository's untracked and ignored folders: seconds in a large repository.
+                    let _task = host::begin_task("Finding GitLab repositories", false);
+                    workspace::rescan(&project, &root);
+                }
                 let items = workspace::pick_items(&project, &root);
                 if items.is_empty() {
                     return Err("This workspace has no GitLab repositories to pick from.".into());
                 }
 
-                let window_root = project.vcs_status()?.map(|status| status.root).unwrap_or_default();
+                let window_root = workspace::status(&project)?.map(|status| status.root).unwrap_or_default();
                 if let Some(picked) = host::pick("Repository merge requests", &items)? {
                     match workspace::same_root(&picked, &window_root) {
                         true => workspace::select(&root, None)?,
@@ -1505,7 +1514,7 @@ fn snippet_content(ctx: &Invocation) -> Result<(String, String), Error> {
 
     let path = editor.path();
     let name = path.rsplit(['/', '\\']).next().unwrap_or(&path);
-    let root = ctx.project().and_then(|p| p.vcs_status().ok().flatten()).map(|s| s.root);
+    let root = ctx.project().and_then(|p| workspace::status(&p).ok().flatten()).map(|s| s.root);
     let file_path = root.as_deref().and_then(|r| relative_path(r, &path)).unwrap_or(name).replace('\\', "/");
 
     Ok((file_path, content))
@@ -1525,7 +1534,7 @@ fn selected_files(ctx: &Invocation) -> Vec<(String, String)> {
     let Some(project) = ctx.project() else {
         return Vec::new();
     };
-    let root = project.vcs_status().ok().flatten().map(|s| s.root);
+    let root = workspace::status(&project).ok().flatten().map(|s| s.root);
 
     ctx.selected_paths()
         .into_iter()
@@ -1602,6 +1611,8 @@ impl Plugin for GitLab {
 
     fn run_command(&mut self, id: &str, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
         let _interactive = api::Interactive::start();
+        // A command is an explicit action: it reads the repository as it is now.
+        workspace::forget_status();
         self.ensure_account()?;
         api::begin_budget();
         match id {
@@ -1654,17 +1665,33 @@ impl Plugin for GitLab {
         // Token-free commands (Open on GitLab, Copy Link) use the workspace repositories too.
         let repository_changed = events.iter().any(|e| matches!(e, Event::VcsChanged(_)));
         if repository_changed {
-            workspace::forget();
+            workspace::repository_changed();
         }
         if self.ensure_account().is_err() { return; }
-        api::begin_budget();
+        // Events run under the host's 5 s limit and hold up the views and editor providers while
+        // they run: GitLab requests made here stop early instead of running into that limit.
+        let _short = api::ShortRequests::start();
+        api::begin_budget_at_most(api::EVENT_BUDGET_SECS);
         self.check_ci_files(events, ctx);
         if !host::secret_is_set(api::token()) {
             return;
         }
 
-        if let Err(e) = self.update_branch(ctx, repository_changed) {
-            host::log(LogLevel::Warn, &format!("merge request of the current branch: {e}"));
+        // Opening and saving files changes neither the branch nor its merge request: they only
+        // look it up when it was never looked up or is due again, never on every file.
+        if self.branch_lookup_due(repository_changed) {
+            self.branch_attempt = Some(branch::now_secs());
+            match self.update_branch(ctx, false) {
+                Ok(()) => self.branch_error = None,
+                Err(e) => {
+                    let message = e.to_string();
+                    // The same failure (no approved host, no network) is logged once, not on every event.
+                    if self.branch_error.as_deref() != Some(message.as_str()) {
+                        host::log(LogLevel::Warn, &format!("merge request of the current branch: {message}"));
+                    }
+                    self.branch_error = Some(message);
+                }
+            }
         }
 
         for event in events {
@@ -2330,7 +2357,7 @@ impl GitLab {
 }
 
 fn resolve_local_includes(file: &mut ci::CiFile, project: &host::Project) {
-    let Some(root) = project.vcs_status().ok().flatten().map(|s| s.root) else {
+    let Some(root) = workspace::status(project).ok().flatten().map(|s| s.root) else {
         file.has_include |= !file.local_includes.is_empty();
         file.local_includes.clear();
         return;

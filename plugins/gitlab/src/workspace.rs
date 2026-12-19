@@ -65,28 +65,108 @@ pub fn select(workspace_root: &str, picked: Option<&str>) -> Result<(), Error> {
     }
 }
 
+/// How long a repository status read is reused when no VCS change event arrives first. In a large
+/// repository one status read takes seconds, and a single click renders the views several times.
+const STATUS_TTL_SECS: u64 = 10;
+
 thread_local! {
     /// The GitLab repositories found, keyed by (workspace root, server); dropped by [`forget`].
     static CACHE: RefCell<BTreeMap<(String, String), Vec<WorkspaceRepo>>> = const { RefCell::new(BTreeMap::new()) };
+    /// Cache entries a VCS change made stale: their remotes and heads are read again on next use.
+    static STALE: RefCell<std::collections::BTreeSet<(String, String)>> = const { RefCell::new(std::collections::BTreeSet::new()) };
+    /// The last status read per project root, with the second it was read; dropped by [`forget_status`].
+    static STATUS: RefCell<BTreeMap<String, (u64, Option<RepositoryStatus>)>> = const { RefCell::new(BTreeMap::new()) };
+    #[cfg(test)]
+    pub(crate) static STATUS_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// The window repository's status, read again only after a VCS change, an explicit action or
+/// [`STATUS_TTL_SECS`]. Every view render and editor event used to read it, which in a large
+/// repository is a full working-tree scan each time.
+pub fn status(project: &Project) -> Result<Option<RepositoryStatus>, Error> {
+    let key = project.root().unwrap_or_default();
+    let now = now_secs();
+    let cached = STATUS.with(|cache| cache.borrow().get(&key).filter(|(at, _)| now.saturating_sub(*at) < STATUS_TTL_SECS).map(|(_, status)| status.clone()));
+    if let Some(status) = cached {
+        return Ok(status);
+    }
+
+    #[cfg(test)]
+    STATUS_READS.set(STATUS_READS.get() + 1);
+    let status = project.vcs_status()?;
+    STATUS.with(|cache| cache.borrow_mut().insert(key, (now, status.clone())));
+    Ok(status)
+}
+
+/// Drops the cached repository status: after a VCS change event, and before an explicit action.
+pub fn forget_status() {
+    STATUS.with(|cache| cache.borrow_mut().clear());
+}
+
+/// A VCS change: statuses, remotes and heads are read again on next use, but the untracked and
+/// ignored folders are not walked again (Repository does that).
+pub fn repository_changed() {
+    forget_status();
+    let keys: Vec<(String, String)> = CACHE.with(|cache| cache.borrow().keys().cloned().collect());
+    STALE.with(|stale| stale.borrow_mut().extend(keys));
 }
 
 /// Drops the discovery cache: the next use walks the workspace again.
 pub fn forget() {
     CACHE.with(|cache| cache.borrow_mut().clear());
+    STALE.with(|stale| stale.borrow_mut().clear());
 }
 
 /// The GitLab repositories of the workspace, the window's own first. Cached per workspace root and
 /// server until [`forget`] runs, so two windows of different workspaces keep their entries instead
-/// of evicting each other's.
+/// of evicting each other's. A cache miss here only looks at the folders the project index lists;
+/// the untracked and ignored folders (where child clones usually are) are walked by [`rescan`],
+/// which the Repository button runs, because in a large repository that walk takes seconds.
 pub fn repositories(project: &Project, root: &str) -> Vec<WorkspaceRepo> {
     let key = (root.to_owned(), api::server());
-    if let Some(repos) = CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
-        return repos;
+    let stale = STALE.with(|stale| stale.borrow_mut().remove(&key));
+    let cached = CACHE.with(|cache| cache.borrow().get(&key).cloned());
+    if let Some(repos) = cached.as_ref().filter(|_| !stale) {
+        return repos.clone();
     }
 
-    let repos = discover(project, root);
+    let mut repos = discover(project, root, false);
+    // After a VCS change, the child repositories the walk found are probed again one by one.
+    for previous in cached.unwrap_or_default() {
+        if !repos.iter().any(|repo| same_root(&repo.root, &previous.root))
+            && let Some(repo) = probe(project, root, &previous.root)
+        {
+            repos.push(repo);
+        }
+    }
     CACHE.with(|cache| cache.borrow_mut().insert(key, repos.clone()));
     repos
+}
+
+/// Walks the workspace again, the untracked and ignored folders of the window's repository
+/// included. For explicit actions only (the Repository button): it can take seconds.
+pub fn rescan(project: &Project, root: &str) -> Vec<WorkspaceRepo> {
+    let repos = discover(project, root, true);
+    let key = (root.to_owned(), api::server());
+    STALE.with(|stale| stale.borrow_mut().remove(&key));
+    CACHE.with(|cache| cache.borrow_mut().insert(key, repos.clone()));
+    repos
+}
+
+/// The child repository `picked` (absolute) of the workspace rooted at `root`, read directly.
+fn probe(project: &Project, root: &str, picked: &str) -> Option<WorkspaceRepo> {
+    let root = root.trim_end_matches(['/', '\\']);
+    let child = picked.strip_prefix(root)?.trim_matches(['/', '\\']);
+    if child.is_empty() || child.contains(['/', '\\']) || child.starts_with('.') || !project.exists(&format!("{child}/.git")).unwrap_or(false) {
+        return None;
+    }
+    let (remote, path) = gitlab_remote(&child_remotes(project, child).ok()?)?;
+    let (branch, commit) = child_head(project, child).unwrap_or((None, None));
+    Some(WorkspaceRepo { root: format!("{root}/{child}"), path, remote, branch, commit })
 }
 
 /// The repository the merge request views show: the pick while it is still a
@@ -95,13 +175,20 @@ pub fn repositories(project: &Project, root: &str) -> Vec<WorkspaceRepo> {
 pub fn resolve(project: &Project) -> Result<Repo, Error> {
     // Without `project.read` there is no workspace discovery; the window's own repository still works.
     let root = project.root().ok();
-    let status = project.vcs_status()?;
+    let status = status(project)?;
     let in_repository = status.is_some();
 
     if let Some(workspace) = root.as_deref()
         && let Some(picked) = selected(workspace)
     {
-        let picked = repositories(project, workspace).into_iter().find(|repo| same_root(&repo.root, &picked));
+        let found = repositories(project, workspace).into_iter().find(|repo| same_root(&repo.root, &picked));
+        // A pick found by the Repository button's walk outlives a dropped cache: probe just that folder.
+        let picked = found.or_else(|| {
+            let repo = probe(project, workspace, &picked)?;
+            let key = (workspace.to_owned(), api::server());
+            CACHE.with(|cache| cache.borrow_mut().entry(key).or_default().push(repo.clone()));
+            Some(repo)
+        });
         match picked {
             Some(repo) => return Ok(repo.into_repo()),
             // The picked repository is gone or left the configured server: fall back to the default.
@@ -169,7 +256,7 @@ pub fn containing(project: &Project, path: &str) -> Option<Repo> {
 /// Whether `path` is under the window's repository root with no `.git` entry (a nested
 /// repository) between them.
 fn in_window_repository(project: &Project, path: &str) -> bool {
-    let Ok(Some(status)) = project.vcs_status() else {
+    let Ok(Some(status)) = status(project) else {
         return false;
     };
     let root = status.root.replace('\\', "/");
@@ -194,7 +281,7 @@ fn in_window_repository(project: &Project, path: &str) -> bool {
 /// `repo` with the commit checked out now. Discovery keeps each repository's commit until the
 /// next VCS change event, which a window without events never gets, so links read it again.
 pub fn with_live_commit(project: &Project, mut repo: Repo) -> Repo {
-    match project.vcs_status() {
+    match status(project) {
         Ok(Some(status)) if same_root(&status.root, &repo.status.root) => repo.status.commit = status.commit,
         _ => {
             if let Ok(commit) = branch::git_ok(project, &["-C", &repo.status.root, "rev-parse", "HEAD"]) {
@@ -228,11 +315,11 @@ fn gitlab_remote(remotes: &[(String, String)]) -> Option<(String, String)> {
 }
 
 /// The window's repository, then the independent child repositories with a GitLab remote.
-fn discover(project: &Project, root: &str) -> Vec<WorkspaceRepo> {
+fn discover(project: &Project, root: &str, walk: bool) -> Vec<WorkspaceRepo> {
     let root = root.trim_end_matches(['/', '\\']).to_owned();
     let mut repos = Vec::new();
 
-    let status = project.vcs_status().ok().flatten();
+    let status = status(project).ok().flatten();
     if let Some((remote, path)) = gitlab_remote(&project.vcs_remotes().unwrap_or_default()) {
         repos.push(WorkspaceRepo {
             root: status.as_ref().map(|status| status.root.clone()).unwrap_or_else(|| root.clone()),
@@ -244,7 +331,8 @@ fn discover(project: &Project, root: &str) -> Vec<WorkspaceRepo> {
     }
 
     let mut probed = 0;
-    for child in child_candidates(project, &root, status.as_ref().map(|status| status.root.as_str())) {
+    // Outside a repository there are no untracked or ignored folders to list.
+    for child in child_candidates(project, &root, walk && status.is_some()) {
         if probed >= MAX_CHILDREN {
             break;
         }
@@ -269,10 +357,12 @@ fn discover(project: &Project, root: &str) -> Vec<WorkspaceRepo> {
 }
 
 /// Direct child folders that may hold an independent repository: every first-level
-/// folder the project index lists files under, plus the untracked and ignored
-/// folders of the window's own repository (child clones are usually ignored there).
-/// `repository_root` is that repository's root, which may be above the project root.
-fn child_candidates(project: &Project, root: &str, repository_root: Option<&str>) -> Vec<String> {
+/// folder the project index lists files under and, when `walk` is set, the untracked
+/// and ignored folders of the window's own repository (child clones are usually ignored
+/// there). `git ls-files --others --directory` lists each such folder once without
+/// descending into it, does not refresh or lock the index (so it causes no VCS change
+/// event), and skips the per-file checks of `git status`.
+fn child_candidates(project: &Project, root: &str, walk: bool) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for glob in ["*/*", "*/*/*"] {
         for path in project.find_files(glob, 4096).unwrap_or_default() {
@@ -282,25 +372,9 @@ fn child_candidates(project: &Project, root: &str, repository_root: Option<&str>
         }
     }
 
-    if let Some(repository_root) = repository_root
-        && let Ok(status) = branch::git_ok(project, &["status", "--porcelain", "-z", "--ignored", "--untracked-files=normal"])
-    {
-        // `XY path` entries, relative to the repository root; a rename or copy is followed by its source path alone.
-        let mut entries = status.split('\0').filter(|entry| !entry.is_empty());
-        while let Some(entry) = entries.next() {
-            let (Some(xy), Some(path)) = (entry.get(..2), entry.get(3..)) else {
-                continue;
-            };
-            if xy.contains(['R', 'C']) {
-                entries.next();
-            }
-            let path = format!("{}/{path}", repository_root.trim_end_matches(['/', '\\']));
-            if within(root, &path)
-                && let Some(name) = first_segment(&path, root)
-            {
-                names.push(name.to_owned());
-            }
-        }
+    // Paths relative to the project root, the working directory of the command.
+    if walk && let Ok(listing) = branch::git_ok(project, &["--no-optional-locks", "ls-files", "-z", "--others", "--directory", "--no-empty-directory"]) {
+        names.extend(listing.split('\0').filter_map(|path| first_segment(path, root)).map(str::to_owned));
     }
 
     names.retain(|name| !name.starts_with('.') && name != "..");
@@ -367,7 +441,7 @@ mod tests {
         host.add_file("svc-c/notes.txt", "x");
         host.add_dir("svc-d/.git");
         host.on_process("git", |args, _| match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-            ["status", "--porcelain", "-z", "--ignored", "--untracked-files=normal"] => git(Some(0), "!! svc-d/\0"),
+            ["--no-optional-locks", "ls-files", "-z", "--others", "--directory", "--no-empty-directory"] => git(Some(0), "svc-d/\0"),
             ["-C", "svc-a", "remote", "-v"] => git(Some(0), "origin\thttps://gitlab.com/g/svc-a.git (fetch)\norigin\thttps://gitlab.com/g/svc-a.git (push)\n"),
             ["-C", "svc-b", "remote", "-v"] => git(Some(0), "origin\tgit@github.com:x/y.git (fetch)\n"),
             ["-C", "svc-d", "remote", "-v"] => git(Some(0), "upstream\thttps://gitlab.com/g/svc-d.git (fetch)\n"),
@@ -388,7 +462,7 @@ mod tests {
         let project = project_of(&host);
 
         assert_eq!(
-            repositories(&project, "/work"),
+            rescan(&project, "/work"),
             [
                 WorkspaceRepo {
                     root: "/work".into(),
@@ -419,7 +493,7 @@ mod tests {
     fn the_cache_serves_until_the_root_or_server_changes_or_forget_runs() {
         let host = workspace();
         let project = project_of(&host);
-        repositories(&project, "/work");
+        rescan(&project, "/work");
 
         host.on_process("git", |_, _| git(Some(128), ""));
         assert_eq!(repositories(&project, "/work").len(), 3, "cached");
@@ -512,17 +586,51 @@ mod tests {
     }
 
     #[test]
-    fn status_paths_are_read_from_the_repository_root_and_rename_sources_are_skipped() {
+    fn untracked_and_ignored_folders_are_listed_only_when_walking() {
         let host = MockHost::install().with_capabilities(CAPS);
         host.set_project_root(Some("/work/sub"));
-        host.on_process("git", |_, _| git(Some(0), "!! sub/svc-d/\0R  sub/new.txt\0sub/docs/old.txt\0?? other/\0"));
+        host.on_process("git", |_, _| git(Some(0), "svc-d/\0new.txt\0docs/old/\0"));
         let project = project_of(&host);
-        assert_eq!(child_candidates(&project, "/work/sub", Some("/work")), ["new.txt", "svc-d"], "a window on a repository subfolder");
+        assert_eq!(child_candidates(&project, "/work/sub", true), ["docs", "new.txt", "svc-d"], "paths relative to the project root");
+        assert!(child_candidates(&project, "/work/sub", false).is_empty());
+        assert!(host.process_runs().len() == 1, "no walk without walk");
+    }
 
-        host.set_project_root(Some("/work"));
-        host.on_process("git", |_, _| git(Some(0), "R  new.txt\0abcd/old.txt\0C  copy.txt\0wxyz/src.txt\0"));
+    /// The scan of a large repository's untracked and ignored folders takes seconds: nothing but
+    /// the Repository button runs it, and a VCS change re-reads heads without walking again.
+    #[test]
+    fn only_an_explicit_rescan_walks_the_repository() {
+        let host = workspace();
         let project = project_of(&host);
-        assert_eq!(child_candidates(&project, "/work", Some("/work")), ["copy.txt", "new.txt"], "rename and copy sources are not entries");
+        let walks = || host.process_runs().iter().filter(|run| run.args.iter().any(|arg| arg == "ls-files")).count();
+
+        let quick = repositories(&project, "/work");
+        assert!(!quick.iter().any(|repo| repo.path == "g/svc-d"), "the ignored clone needs the walk");
+        assert!(pickable(&project));
+        let _ = resolve(&project);
+        let _ = containing(&project, "/work/svc-a/x.rs");
+        assert_eq!(walks(), 0, "views, links and events never walk");
+
+        assert!(rescan(&project, "/work").iter().any(|repo| repo.path == "g/svc-d"));
+        assert_eq!(walks(), 1);
+        repository_changed();
+        assert!(repositories(&project, "/work").iter().any(|repo| repo.path == "g/svc-d"), "a VCS change keeps the found repositories");
+        assert_eq!(walks(), 1);
+    }
+
+    #[test]
+    fn the_status_is_read_once_until_a_vcs_change() {
+        let host = workspace();
+        let project = project_of(&host);
+        STATUS_READS.set(0);
+        for _ in 0..5 {
+            status(&project).unwrap();
+        }
+        assert_eq!(STATUS_READS.get(), 1);
+        host.set_vcs_status(Some(RepositoryStatus { commit: Some("new".into()), ..root_status("/work") }));
+        repository_changed();
+        assert_eq!(status(&project).unwrap().unwrap().commit.as_deref(), Some("new"));
+        assert_eq!(STATUS_READS.get(), 2);
     }
 
     #[test]

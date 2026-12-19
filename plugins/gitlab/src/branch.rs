@@ -14,6 +14,9 @@ use crate::{DETAILS, GitLab, first_line, relative_path, review, safe};
 pub const STATUS_ITEM: &str = "merge-request";
 pub(crate) const THREAD_MARKER: &str = "icons/marker-thread.svg";
 const RECHECK_SECS: u64 = 300;
+/// After a failed lookup (no approved host, no network, a rejected token) events wait this long
+/// before trying again, so a broken setup does not cost a request on every event.
+const RETRY_AFTER_FAILURE_SECS: u64 = 60;
 
 /// The menu of the branch's merge request item, from the merge request already fetched.
 fn status_menu(mr: &MergeRequest) -> Vec<StatusMenuEntry> {
@@ -41,7 +44,7 @@ pub struct BranchReview {
     pub threads: Vec<Discussion>,
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -363,6 +366,21 @@ impl GitLab {
         Ok(branch)
     }
 
+    /// Whether an event should look up the current branch's merge request now: after a VCS change
+    /// (not right after a failure), and otherwise only when it was never looked up or the last lookup
+    /// is [`RECHECK_SECS`] old. Opening or saving a file alone does not. A lookup reaches GitLab only
+    /// when the branch, its upstream or its commit changed, or the result is [`RECHECK_SECS`] old.
+    pub(crate) fn branch_lookup_due(&self, repository_changed: bool) -> bool {
+        let Some(attempt) = self.branch_attempt else {
+            return true;
+        };
+        let since = now_secs().saturating_sub(attempt);
+        if self.branch_error.is_some() {
+            return since >= RETRY_AFTER_FAILURE_SECS;
+        }
+        repository_changed || since >= RECHECK_SECS
+    }
+
     /// Finds the open merge request of the window's branch (its upstream on a
     /// gitlab.com remote; not forks, as in the original) and shows it.
     pub(crate) fn update_branch(&mut self, ctx: &Invocation, force: bool) -> Result<(), Error> {
@@ -370,7 +388,7 @@ impl GitLab {
             return Ok(());
         };
 
-        let Some(status) = project.vcs_status()? else {
+        let Some(status) = crate::workspace::status(&project)? else {
             self.clear_branch();
             return Ok(());
         };
@@ -436,6 +454,7 @@ impl GitLab {
         let _ = host::set_context("branchMergeRequest", mr.is_some());
         self.branch = Some(BranchReview { key, checked_at: now_secs(), root: status.root, mr, threads });
         self.republish();
+        self.branch_error = None;
 
         Ok(())
     }

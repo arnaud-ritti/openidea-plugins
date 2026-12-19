@@ -4772,7 +4772,7 @@ mod workspace_selector {
         host.add_dir("svc-a/.git");
         host.add_file("svc-a/README.md", "x");
         host.on_process("git", |args, _| match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-            ["status", "--porcelain", "-z", "--ignored", "--untracked-files=normal"] => Ok(ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() }),
+            ["--no-optional-locks", "ls-files", "-z", "--others", "--directory", "--no-empty-directory"] => Ok(ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() }),
             ["-C", "svc-a", "remote", "-v"] => {
                 Ok(ProcessOutput { status: Some(0), stdout: "origin\thttps://gitlab.com/g/svc-a.git (fetch)\n".into(), stderr: String::new() })
             }
@@ -4983,5 +4983,117 @@ mod workspace_selector {
         GitLab::default().handle_events(&[Event::VcsChanged("/project".into())], &host.invocation());
 
         assert_eq!(workspace::repositories(&project, "/project").len(), 1, "the window's repository left GitLab");
+    }
+}
+
+/// Large repositories (#32): reading the repository status or walking its folders takes seconds
+/// there, and the host stops a plugin whose event or view call runs past 5 s.
+mod large_repository {
+    use super::*;
+
+    fn gitlab_requests(host: &MockHost) -> usize {
+        host.requests().len()
+    }
+
+    fn walks(host: &MockHost) -> usize {
+        host.process_runs().iter().filter(|run| run.args.iter().any(|arg| arg == "status" || arg == "ls-files")).count()
+    }
+
+    #[test]
+    fn opening_and_saving_files_does_not_look_the_merge_request_up_again() {
+        let host = setup();
+        host.set_vcs_status(Some(status("feature")));
+        let mut plugin = GitLab::default();
+        plugin.handle_events(&[Event::VcsChanged("/project".into())], &host.invocation());
+        let after_lookup = gitlab_requests(&host);
+        assert!(after_lookup > 0);
+
+        for n in 0..50 {
+            let path = format!("/project/src/f{n}.rs");
+            plugin.handle_events(&[Event::FileOpened(path.clone()), Event::FileSaved(path)], &host.invocation());
+        }
+
+        assert_eq!(gitlab_requests(&host), after_lookup, "no GitLab request per opened or saved file");
+        assert_eq!(host.status_items()["merge-request"].text, "!7 on feature");
+    }
+
+    #[test]
+    fn a_vcs_change_without_a_new_commit_does_not_reach_gitlab_but_a_new_commit_does() {
+        let host = setup();
+        host.set_vcs_status(Some(status("feature")));
+        let mut plugin = GitLab::default();
+        plugin.handle_events(&[Event::VcsChanged("/project".into())], &host.invocation());
+        let after_lookup = gitlab_requests(&host);
+
+        // Git rewrites the index, fetches, or another tool runs `git status`: same branch, same commit.
+        for _ in 0..10 {
+            plugin.handle_events(&[Event::VcsChanged("/project".into())], &host.invocation());
+        }
+        assert_eq!(gitlab_requests(&host), after_lookup);
+
+        host.set_vcs_status(Some(RepositoryStatus { commit: Some("def999".into()), ..status("feature") }));
+        plugin.handle_events(&[Event::VcsChanged("/project".into())], &host.invocation());
+        assert!(gitlab_requests(&host) > after_lookup, "a commit is looked up");
+    }
+
+    #[test]
+    fn a_failing_lookup_is_not_retried_on_every_event_and_is_logged_once() {
+        let host = setup();
+        host.set_vcs_status(Some(status("feature")));
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = calls.clone();
+        host.on_fetch(move |_| {
+            counter.set(counter.get() + 1);
+            Err(Error::Denied("net:gitlab.com".into()))
+        });
+        let mut plugin = GitLab::default();
+
+        plugin.handle_events(&[Event::VcsChanged("/project".into())], &host.invocation());
+        let attempts = calls.get();
+        assert_eq!(attempts, 1);
+        for n in 0..20 {
+            plugin.handle_events(&[Event::FileOpened(format!("/project/f{n}.rs"))], &host.invocation());
+            plugin.handle_events(&[Event::VcsChanged("/project".into())], &host.invocation());
+        }
+
+        assert_eq!(calls.get(), attempts, "no retry on every event");
+        let warnings = host.logs().iter().filter(|(_, message)| message.starts_with("merge request of the current branch")).count();
+        assert_eq!(warnings, 1, "{:?}", host.logs());
+    }
+
+    #[test]
+    fn views_and_events_never_walk_the_repository_folders() {
+        let host = setup();
+        // The window's remote is not on the configured server (a self-hosted server not set yet):
+        // the views fall back to the workspace's repositories.
+        host.set_vcs_remotes(&[("origin", "git@gitlab.example.com:g/p.git")]);
+        host.on_process("git", |_, _| Ok(ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() }));
+        let mut plugin = GitLab::default();
+
+        plugin.handle_events(&[Event::VcsChanged("/project".into()), Event::FileOpened("/project/a.rs".into())], &host.invocation());
+        let _ = plugin.render(LIST, None, &host.invocation());
+        let _ = plugin.render(DETAILS, None, &host.invocation());
+        let _ = plugin.handle(LIST, ViewEvent::Button("refresh".into()), &host.invocation());
+
+        assert_eq!(walks(&host), 0, "{:?}", host.process_runs());
+
+        let _ = plugin.handle(LIST, ViewEvent::Button("repo".into()), &host.invocation());
+        assert_eq!(walks(&host), 1, "the Repository button walks them, once");
+        assert!(host.tasks().iter().any(|task| task.title == "Finding GitLab repositories"), "with a progress task: up to 60 s");
+    }
+
+    #[test]
+    fn one_click_reads_the_repository_status_once() {
+        let host = setup();
+        let mut plugin = GitLab::default();
+        workspace::STATUS_READS.set(0);
+
+        for _ in 0..3 {
+            plugin.render(LIST, None, &host.invocation()).unwrap();
+            plugin.render(DETAILS, None, &host.invocation()).unwrap();
+        }
+        plugin.handle_events(&[Event::FileOpened("/project/a.rs".into())], &host.invocation());
+
+        assert_eq!(workspace::STATUS_READS.get(), 1);
     }
 }

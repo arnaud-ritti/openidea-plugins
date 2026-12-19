@@ -43,7 +43,7 @@ A workspace folder can hold several independent git repositories: the folder's o
 - **GitLab: Open on GitLab** and **GitLab: Copy Link** use the repository containing the file, whichever one the tab shows.
 - **Check Out Branch**, worktrees and **GitLab: Create Merge Request** run git in the window's own repository only. For a child repository, open its folder in its own window.
 - **GitLab: Show Current Branch's Merge Request** switches back to the window's own repository.
-- Child folders are found from the project index and the folders git ignores or doesn't track. Up to 32 child repositories are read.
+- Child folders are found from the project index. **Repository** also lists the folders git ignores or doesn't track, where clones usually are; in a large repository that takes a few seconds and shows progress. Up to 32 child repositories are read.
 
 ### Review a merge request
 
@@ -108,7 +108,7 @@ The **Description** and diff comments render CommonMark: tables, task lists, str
 
 When the branch's upstream is on a GitLab remote, the status bar shows `!iid on <branch>` for its open merge request. Forks are skipped. Click it for a menu: **Show Merge Request** selects it in **Details**, **Open Merge Request on GitLab** opens its page, and **Open Pipeline on GitLab** appears when GitLab reported its latest pipeline.
 
-A branch other than the default branch with no open merge request shows **GitLab: Create Merge Request** instead. The lookup runs again on every repository change. It also runs when a file opens, if the commit changed or the last lookup is over 5 minutes old.
+A branch other than the default branch with no open merge request shows **GitLab: Create Merge Request** instead. After a repository change the plugin asks GitLab again only when the branch, its upstream or its commit changed; otherwise it asks again at most every 5 minutes. Opening or saving files doesn't trigger a lookup. After a failed lookup (no network, host not approved, token rejected) it waits a minute and logs the reason once.
 
 With **Show the current branch's unresolved merge request threads in the editor** on, unresolved threads appear in open files. Each shows as a gutter marker and an `Info` problem (source `GitLab`) on its line, new side. They're hidden while the local branch is behind its upstream.
 
@@ -270,6 +270,7 @@ The token is added to requests by the IDE; the plugin never reads it ([how token
 | Clicking a diff line does nothing in **Changes** | The desktop IDE blocks scripts in plugin pages. Comment from **Overview** or on GitLab. Use **Files** for Viewed. |
 | "Snapshot … budget exhausted; retry explicitly." | Wait a moment, then **Refresh Snapshot** again. |
 | Lists look incomplete | Long lists stop after 10 pages or 35 s. Use **Filter** to narrow them. |
+| A child clone that git ignores isn't offered | Click **Repository**: it lists the ignored and untracked folders, which the panel doesn't do on its own. |
 
 More: [repository troubleshooting](../../README.md#troubleshooting).
 
@@ -298,6 +299,13 @@ More: [repository troubleshooting](../../README.md#troubleshooting).
 - The IDE puts the token in the `Authorization` header; the plugin only gets secret placeholders.
 - A self-hosted server uses `net:ask`, revocable under Settings › Plugins.
 - Lists are read page by page: merge requests 50 per page, projects 100 per page, up to 10 pages each. All the lists of one command or refresh share a 35 s budget; lists after it are partial or empty.
+- Background lookups (the current branch's merge request) share 3 s for all their requests, because the IDE stops an event handler after 5 s.
+
+### Large repositories
+
+- The repository status (a full working-tree scan in Git) is read once and reused until a repository change, a command, **Refresh**, or 10 s, instead of on every view render and editor event.
+- Child repositories found by **Repository** are kept until **Refresh** or the next **Repository**; a repository change re-reads their remotes and branches, without listing the folders again.
+- The folder listing uses `git ls-files --others --directory`, which doesn't refresh or lock the index, so it doesn't cause a repository change event of its own.
 
 ### Input checks
 

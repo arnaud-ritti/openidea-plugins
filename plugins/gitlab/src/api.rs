@@ -487,6 +487,26 @@ thread_local! {
     static DEADLINE: Cell<Option<u64>> = const { Cell::new(None) };
     static CALLBACK_DEADLINE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
     static INTERACTIVE: Cell<bool> = const { Cell::new(false) };
+    static SHORT_DEADLINE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
+/// The paging budget of an event, in seconds: the host stops an event handler after 5 s.
+pub(crate) const EVENT_BUDGET_SECS: u64 = 3;
+
+/// Background work (events) gets [`EVENT_BUDGET_SECS`] for all its GitLab requests together: each
+/// request's timeout is what is left of it, so a slow server fails the lookup instead of the host
+/// stopping the plugin as crashed.
+pub(crate) struct ShortRequests { previous: Option<std::time::Instant> }
+impl ShortRequests {
+    pub(crate) fn start() -> Self {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(EVENT_BUDGET_SECS);
+        Self { previous: SHORT_DEADLINE.replace(Some(deadline)) }
+    }
+}
+impl Drop for ShortRequests {
+    fn drop(&mut self) {
+        SHORT_DEADLINE.set(self.previous);
+    }
 }
 
 /// Content-tab actions expire after15s in the pinned host. Limit their remote
@@ -500,6 +520,14 @@ impl CallbackReadBudget {
 }
 impl Drop for CallbackReadBudget {fn drop(&mut self){CALLBACK_DEADLINE.set(self.previous);}}
 fn callback_timeout_ms(limit:u32)->Result<u32,Error> {
+    let limit=match SHORT_DEADLINE.get() {
+        Some(deadline)=>{
+            let left=deadline.saturating_duration_since(std::time::Instant::now()).as_millis().min(u128::from(limit)) as u32;
+            if left==0 {return Err(format!("{} did not answer in time. Open the GitLab window to retry.",server_host()).into());}
+            left
+        }
+        None=>limit,
+    };
     let remaining=CALLBACK_DEADLINE.get().map(|d|d.saturating_duration_since(std::time::Instant::now()).as_millis().min(u128::from(limit)) as u32).unwrap_or(limit);
     if remaining==0 {return Err("Snapshot callback read budget exhausted; retry explicitly.".into());}Ok(remaining)
 }
@@ -518,6 +546,11 @@ pub fn begin_budget() {
 
 pub(crate) fn begin_budget_at(now: u64) {
     DEADLINE.set(Some(now + PAGING_BUDGET_SECS));
+}
+
+/// Starts a paging budget of at most `secs`, for calls the host stops after 5 s.
+pub fn begin_budget_at_most(secs: u64) {
+    DEADLINE.set(Some(now_secs() + secs.min(PAGING_BUDGET_SECS)));
 }
 
 pub(crate) fn require_read_budget()->Result<(),Error> {
