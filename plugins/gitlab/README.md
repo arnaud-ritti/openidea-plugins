@@ -32,6 +32,7 @@ The **Merge Requests** tab lists the project's merge requests as `!iid title`, w
 - Expand a merge request to load its timeline in date order: threads (author, reply count, resolved or not, `path:line`) with their replies, plus GitLab's system notes and state, label and milestone changes.
 - **Hide Events** / **Show Events** toggles the system notes and changes.
 - Select an item to show it in **Details**. A selected thread or reply is the one you reply to.
+- Double-click a merge request (or press Enter) to open it in **Details**. Double-click a diff thread to open its line in the editor. The arrow next to a row, or the Left and Right keys, expand and collapse it.
 - Diff threads open their local source line when available. Other threads keep their GitLab links.
 
 ### Several repositories in one window

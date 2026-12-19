@@ -4985,3 +4985,86 @@ mod workspace_selector {
         assert_eq!(workspace::repositories(&project, "/project").len(), 1, "the window's repository left GitLab");
     }
 }
+
+
+/// Selecting a merge request loads its threads for Details; its row in the list stays collapsed.
+#[test]
+fn selecting_a_merge_request_does_not_expand_its_row() {
+    let host = setup();
+    let mut plugin = GitLab::default();
+    plugin.render(LIST, None, &host.invocation()).unwrap();
+    plugin.handle(LIST, ViewEvent::Select("mr:7".into()), &host.invocation()).unwrap();
+    plugin.render(DETAILS, None, &host.invocation()).unwrap();
+
+    let view = plugin.render(LIST, None, &host.invocation()).unwrap();
+    let Body::Tree(items) = &view.body else { panic!("{view:?}") };
+    assert_eq!(items.len(), 1, "{:?}", items.iter().map(|i| &i.label).collect::<Vec<_>>());
+    assert!(!items[0].expanded);
+
+    plugin.handle(LIST, ViewEvent::Expand("mr:7".into()), &host.invocation()).unwrap();
+    let view = plugin.render(LIST, None, &host.invocation()).unwrap();
+    let Body::Tree(items) = &view.body else { panic!("{view:?}") };
+    assert!(items.len() > 1 && items[0].expanded);
+}
+
+/// What the web view sends (ui-kit messages), not only the Rust handlers: a double click or Enter on a
+/// merge request row opens it in Details, and on a diff thread opens its line in the editor.
+mod activation {
+    use super::*;
+
+    const FRAME: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn send(plugin: &mut GitLab, host: &MockHost, view: &str, sequence: u64, op: serde_json::Value) -> serde_json::Value {
+        let mut message = serde_json::json!({"channel":"ui-kit","sequence":sequence,"targetView":view,"frameId":FRAME,"project":"/project"});
+        message.as_object_mut().unwrap().extend(op.as_object().unwrap().clone());
+        plugin.handle(view, ViewEvent::Message(message.to_string()), &host.invocation()).unwrap();
+        serde_json::from_str(&host.view_messages().last().unwrap().1).unwrap()
+    }
+
+    #[test]
+    fn the_list_asks_the_web_view_to_activate_merge_request_rows() {
+        let host = setup();
+        let reply = send(&mut GitLab::default(), &host, LIST, 1, serde_json::json!({"op":"render"}));
+        assert_eq!(reply["model"]["activateExpandable"], true, "otherwise a double click only expands the row");
+    }
+
+    #[test]
+    fn activating_a_merge_request_row_opens_it_in_details() {
+        let host = setup();
+        let mut plugin = GitLab::default();
+        send(&mut plugin, &host, LIST, 1, serde_json::json!({"op":"render"}));
+
+        let reply = send(&mut plugin, &host, LIST, 2, serde_json::json!({"op":"event","event":{"kind":"activate","key":"mr:7"}}));
+
+        assert!(reply["error"].is_null(), "{reply}");
+        assert_eq!(reply["model"]["activeView"], DETAILS);
+        assert!(reply["model"]["status"].as_str().unwrap_or("").contains("feature → main"), "{}", reply["model"]["status"]);
+        assert_eq!(host.storage().get("selected").map(String::as_str), Some("7"));
+    }
+
+    #[test]
+    fn a_single_click_then_the_details_tab_shows_the_selected_merge_request() {
+        let host = setup();
+        let mut plugin = GitLab::default();
+        send(&mut plugin, &host, LIST, 1, serde_json::json!({"op":"render"}));
+        send(&mut plugin, &host, LIST, 2, serde_json::json!({"op":"event","event":{"kind":"select","key":"mr:7"}}));
+
+        let reply = send(&mut plugin, &host, LIST, 3, serde_json::json!({"op":"select-view","target":DETAILS}));
+
+        assert_eq!(reply["model"]["activeView"], DETAILS);
+        assert!(reply["model"]["status"].as_str().unwrap_or("").contains("feature → main"), "{}", reply["model"]["status"]);
+    }
+
+    #[test]
+    fn activating_a_diff_thread_opens_its_line() {
+        let host = setup();
+        let mut plugin = GitLab::default();
+        send(&mut plugin, &host, LIST, 1, serde_json::json!({"op":"render"}));
+        send(&mut plugin, &host, LIST, 2, serde_json::json!({"op":"event","event":{"kind":"expand","key":"mr:7"}}));
+
+        let reply = send(&mut plugin, &host, LIST, 3, serde_json::json!({"op":"event","event":{"kind":"activate","key":"d:7:d1"}}));
+
+        assert!(reply["error"].is_null(), "{reply}");
+        assert_eq!(host.opened_locations(), [("/project/src/a.rs".to_owned(), 3, 0)]);
+    }
+}

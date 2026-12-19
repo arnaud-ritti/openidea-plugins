@@ -289,7 +289,7 @@
     };
     const kind = row.key.split(":")[0];
     const actions=(state.model.actions || []).filter(action=>action.enabled !== false && (!action.kind || action.kind === kind) && (!action.keys || action.keys.includes(row.key)));
-    if(row.activationEnabled !== false && !actions.some(action=>action.replacesOpen)) item(row.activationLabel || (row.expandable ? (row.expanded ? tr("shared.collapse","Collapse"):tr("shared.expand","Expand")) : tr("shared.open","Open")),()=>activate(row,body),row.activationIcon || (row.expandable ? (row.expanded ? "chevron-up":"chevron-down") : "file"));
+    if(row.activationEnabled !== false && !actions.some(action=>action.replacesOpen)) item(row.activationLabel || (row.expandable && state.model.activateExpandable !== true ? (row.expanded ? tr("shared.collapse","Collapse"):tr("shared.expand","Expand")) : tr("shared.open","Open")),()=>activate(row,body),row.activationIcon || (row.expandable ? (row.expanded ? "chevron-up":"chevron-down") : "file"));
     for (const action of actions) {
       item(action.label,()=>send({op:"command",id:action.id,key:row.key}),action.icon);
     }
@@ -304,7 +304,7 @@
     item(tr("shared.showDetails","Show Details…"),()=>showDetails(row,body),"info");
     return menu;
   }
-  function activate(row, body) { if(row.activationEnabled === false) return; if(body.kind === "tree" && row.expandable){event({kind:row.expanded ? "collapse":"expand",key:row.key});return;} event(body.kind === "table" ? { kind: "table-activate", row: row.row } : { kind: "activate", key: row.key }); }
+  function activate(row, body) { if(row.activationEnabled === false) return; if(body.kind === "tree" && row.expandable && state.model.activateExpandable !== true){event({kind:row.expanded ? "collapse":"expand",key:row.key});return;} event(body.kind === "table" ? { kind: "table-activate", row: row.row } : { kind: "activate", key: row.key }); }
   function methodBadges(value) {
     const methods = typeof value === "string" ? [...new Set(value.toUpperCase().split("|"))] : [];
     const known = ["GET","HEAD","POST","PUT","PATCH","DELETE","OPTIONS","TRACE","CONNECT","ANY","*"];
@@ -485,6 +485,8 @@
         rowNode.append(td);
       });
       rowNode.addEventListener("click", () => { if(!current())return;selectVisible(row);rowEvent(body.kind === "table" ? {kind:"table-select",row:row.row} : {kind:"select",key:row.key}); });
+      // A double click activates; it must not also select the label's text.
+      rowNode.addEventListener("mousedown",e => {if(e.detail > 1)e.preventDefault();});
       rowNode.addEventListener("dblclick",() => {if(current())activate(row,body);});
       rowNode.addEventListener("keydown",e => {
         if(e.target !== rowNode || !current() || e.ctrlKey || e.metaKey || e.altKey) return;

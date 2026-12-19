@@ -441,6 +441,9 @@ struct Details {
 
 #[derive(Default)]
 pub struct GitLab {
+    /// Merge requests expanded in the list. Kept apart from the loaded threads: Details loads the
+    /// selected merge request's threads too, and that used to expand its row in the list.
+    expanded: BTreeSet<u64>,
     me: Option<User>,
     timeline: timeline::State,
     draft_selected: Option<u64>,
@@ -519,6 +522,7 @@ impl GitLab {
         self.timeline = timeline::State::default();
         self.draft_selected = None;
         self.threads.clear();
+        self.expanded.clear();
         self.events.clear();
         self.details = None;
         self.diffs = None;
@@ -729,7 +733,7 @@ impl GitLab {
             let key = format!("mr:{}", mr.iid);
             let draft = if mr.draft { "Draft · " } else { "" };
             let detail = format!("{draft}{} · {} → {}", mr.author.username, mr.source_branch, mr.target_branch);
-            let expanded = self.threads.contains_key(&mr.iid);
+            let expanded = self.expanded.contains(&mr.iid) && self.threads.contains_key(&mr.iid);
             let item = TreeItem::new(&key, &format!("!{} {}", mr.iid, mr.title)).icon(merge_request_icon(mr)).detail(&detail);
             items.push(item.expandable(expanded));
 
@@ -802,7 +806,7 @@ impl GitLab {
             ViewEvent::Button(id) if id == "events" => {
                 storage::set(EVENTS_KEY, &(!preference(EVENTS_KEY, true)).to_string())?;
                 let repo = gitlab_project(ctx)?;
-                let expanded: Vec<u64> = self.threads.keys().copied().collect();
+                let expanded: Vec<u64> = self.expanded.iter().copied().collect();
                 for iid in expanded {
                     self.load_timeline(&repo.path, iid)?;
                 }
@@ -855,6 +859,7 @@ impl GitLab {
                 let repo = gitlab_project(ctx)?;
                 let _task = host::begin_task("Loading timeline", false);
                 self.load_timeline(&repo.path, iid)?;
+                self.expanded.insert(iid);
             }
             ViewEvent::Collapse(key) => {
                 let Some(Key::MergeRequest(iid)) = Key::parse(&key) else {
@@ -863,8 +868,7 @@ impl GitLab {
                     return Ok(());
                 };
 
-                self.threads.remove(&iid);
-                self.events.remove(&iid);
+                self.expanded.remove(&iid);
             }
             ViewEvent::Activate(key) => return self.activate(&key, ctx),
             _ => return Ok(()),
