@@ -119,6 +119,19 @@ fn comment_free(raw: &str, in_comment: &mut bool) -> Option<String> {
     Some(kept).filter(|kept| !kept.trim().is_empty())
 }
 
+/// The text of one line of Markdown without its inline markup: `**bold**`, `code`, [links](…).
+fn inline_text(line: &str) -> String {
+    let mut text = String::with_capacity(line.len());
+    for event in Parser::new_ext(line, Options::ENABLE_STRIKETHROUGH) {
+        match event {
+            Event::Text(t) | Event::Code(t) => text.push_str(&t),
+            Event::SoftBreak | Event::HardBreak => text.push(' '),
+            _ => {}
+        }
+    }
+    text.trim().to_owned()
+}
+
 /// The first line of `text` a reader would see, for titles and previews: HTML comments (bots put
 /// hidden metadata there) and tags are dropped, heading, quote and list markers are trimmed, and
 /// lines left empty (a comment, `<details>`, a rule) are skipped.
@@ -152,7 +165,7 @@ pub(crate) fn preview_line(text: &str) -> String {
             let plain = plain.trim_start_matches('#').trim_start();
             let plain = plain.trim_start_matches('>').trim_start();
             let plain = plain.strip_prefix("- ").or_else(|| plain.strip_prefix("* ")).unwrap_or(plain);
-            plain.trim().to_owned()
+            inline_text(plain.trim())
         })
         .find(|line| !line.is_empty() && !line.chars().all(|c| matches!(c, '-' | '*' | '_' | '=' | '`' | ' ')))
         .unwrap_or_default()
@@ -312,7 +325,8 @@ mod preview_tests {
     #[test]
     fn hidden_comments_and_markup_never_become_the_title() {
         let bot = "<!-- review-bot-comment {\"id\": \"BUG_example-0001\"} -->\n\n**Possible null dereference** in `parse`\n\nDetails…";
-        assert_eq!(preview_line(bot), "**Possible null dereference** in `parse`");
+        assert_eq!(preview_line(bot), "Possible null dereference in parse");
+        assert_eq!(preview_line("See [the docs](https://example.com) and ~~old~~ text"), "See the docs and old text");
         assert_eq!(preview_line("<!--\nmulti\nline\n-->\nReal text"), "Real text");
         assert_eq!(preview_line("<!-- never closed\nhidden"), "");
         assert_eq!(preview_line("<details>\n<summary>Show the log</summary>\n\nlog"), "Show the log");
