@@ -124,7 +124,11 @@ When a review thread has a suggestion block (` ```suggestion:-N+M `) on a line o
 
 ### Check out a merge request
 
-- **Check Out Branch** (Details button) fetches the source branch and checks it out, creating a tracking branch if needed. An existing local branch is fast-forwarded, or left alone if it has diverged. Fork merge requests are fetched from `refs/merge-requests/<iid>/head` into `fork/<author>/<branch>`.
+- **Check Out Branch** switches the window's repository to the merge request's branch in one step. It is in the row's context menu in **Merge Requests**, a button in **Details**, and the command **GitLab: Check Out Merge Request Branch** for the selected merge request.
+  - Only that branch is fetched (no tags, no other branches), in the background with progress. A single-branch clone gets the branch added to its fetch list.
+  - A new local branch tracks the remote one. An existing one is fast-forwarded, or left alone if it has diverged. Fork merge requests are fetched from `refs/merge-requests/<iid>/head` into `fork/<author>/<branch>`.
+  - With uncommitted changes it asks: stash them (`git stash pop` brings them back) or cancel. Nothing is discarded.
+  - If another worktree already has the branch, it offers to open that worktree instead.
 - **GitLab: Open Merge Request in Worktree** fetches the selected merge request (else the current branch's) and runs `git worktree add --detach` in a sibling folder `<repository>-<branch>`. Git refuses a folder that already holds files. A notification shows the path and offers **Open Worktree**.
 - **GitLab: Open Existing Merge Request Worktree** lists your local worktrees that match the merge request's head, and opens the one you pick in a new window. It creates nothing.
 - **GitLab: Check Out Merge Request Source (glab)…** checks out the source branch with `glab` in a terminal. See [Commands](#commands).
@@ -192,7 +196,7 @@ The GitLab icon is shown on `.gitlab-ci.yml`, `.gitlab-ci.yaml`, `*.gitlab-ci.ym
 
 Find them in Search Everywhere › Actions (⇧⇧) under **GitLab**; bind keys in Settings › Keymap. No shortcuts are set by default.
 
-**Edit Merge Request**, **Re-request Review…**, **Open Existing Merge Request Worktree** and **Check Out Merge Request Source (glab)…** stay disabled until you select a merge request. **Open Cloned or Worktree Folder** stays disabled until a clone or worktree is offered.
+**Edit Merge Request**, **Re-request Review…**, **Check Out Merge Request Branch**, **Open Existing Merge Request Worktree** and **Check Out Merge Request Source (glab)…** stay disabled until you select a merge request. **Open Cloned or Worktree Folder** stays disabled until a clone or worktree is offered.
 
 | Command | What it does | Menus |
 |---|---|---|
@@ -203,6 +207,7 @@ Find them in Search Everywhere › Actions (⇧⇧) under **GitLab**; bind keys 
 | **GitLab: Create Merge Request** | Asks for branches, title, description and draft, then creates the merge request. | Tools |
 | **GitLab: Share Project** | Creates a GitLab project and pushes this repository to it. Needs a commit, a checked-out branch and no GitLab remote yet. | Tool window button, when there is no GitLab remote |
 | **GitLab: Show Current Branch's Merge Request** | Selects the current branch's merge request (also in the status bar item's menu). | — |
+| **GitLab: Check Out Merge Request Branch** | Fetches only the selected merge request's branch and switches to it; asks to stash local changes; offers a worktree that already has the branch. | Merge Requests row context menu **Check Out Branch**, Details button **Check Out Branch** |
 | **GitLab: Open Merge Request in Worktree** | Adds a detached worktree for the merge request in a sibling folder. | — |
 | **GitLab: Open Existing Merge Request Worktree** | Opens a local worktree that matches the merge request's head, in a new window. Creates nothing. | Details › **More…** |
 | **GitLab: Open Cloned or Worktree Folder** | Opens the folder from the last clone or new worktree in a new window. The **Open Clone** / **Open Worktree** notification buttons run it. | — |

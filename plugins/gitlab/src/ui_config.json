@@ -5,7 +5,15 @@
     "merge-request": "Details",
     "gitlab-projects": "Projects"
   },
-  "actions": [],
+  "actions": [
+    {
+      "view": "merge-requests",
+      "id": "checkout-merge-request",
+      "label": "Check Out Branch",
+      "kind": "mr",
+      "icon": "branch"
+    }
+  ],
   "project_independent": false,
   "project_bound_buttons": [],
   "group": {

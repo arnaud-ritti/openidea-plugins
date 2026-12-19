@@ -795,7 +795,9 @@ fn check_out_fetches_and_tracks_the_source_branch() {
     assert_eq!(
         git_runs(&host),
         [
-            "fetch -- origin +refs/heads/feature:refs/remotes/origin/feature",
+            "worktree list --porcelain -z",
+            "config --get-all remote.origin.fetch",
+            "fetch --no-tags -- origin +refs/heads/feature:refs/remotes/origin/feature",
             "rev-parse --verify --quiet refs/heads/feature",
             "checkout -b feature --track origin/feature",
         ]
@@ -822,19 +824,19 @@ fn fork_checkout_confirms_existing_branch() {
     let mut plugin = selected(&host);
     plugin.handle(DETAILS, ViewEvent::Button("checkout".into()), &host.invocation()).unwrap();
     let runs = git_runs(&host);
-    assert_eq!(runs.len(), 1, "{runs:?}");
-    assert!(runs[0].starts_with("rev-parse --verify --quiet refs/heads/fork/"), "{runs:?}");
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert!(runs[1].starts_with("rev-parse --verify --quiet refs/heads/fork/"), "{runs:?}");
 
     let host = fork_host(true);
     let mut plugin = selected(&host);
     host.answer_next_prompt(Some(&["ok"]));
     plugin.handle(DETAILS, ViewEvent::Button("checkout".into()), &host.invocation()).unwrap();
-    assert!(git_runs(&host).iter().any(|r| r.starts_with("fetch -- origin +refs/merge-requests/7/head:refs/heads/fork/")), "{:?} {:?}", git_runs(&host), plugin.status);
+    assert!(git_runs(&host).iter().any(|r| r.starts_with("fetch --no-tags -- origin +refs/merge-requests/7/head:refs/heads/fork/")), "{:?} {:?}", git_runs(&host), plugin.status);
 
     let host = fork_host(false);
     let mut plugin = selected(&host);
     plugin.handle(DETAILS, ViewEvent::Button("checkout".into()), &host.invocation()).unwrap();
-    assert!(git_runs(&host).iter().any(|r| r.starts_with("fetch -- origin +refs/merge-requests/7/head:")));
+    assert!(git_runs(&host).iter().any(|r| r.starts_with("fetch --no-tags -- origin +refs/merge-requests/7/head:")));
 }
 
 #[test]
@@ -846,7 +848,7 @@ fn fork_checkout_treats_an_unexpected_rev_parse_status_as_an_error() {
     let result = plugin.handle(DETAILS, ViewEvent::Button("checkout".into()), &host.invocation());
 
     assert!(git_runs(&host).iter().all(|r| !r.starts_with("fetch") && !r.starts_with("checkout")), "{:?}", git_runs(&host));
-    assert!(result.is_err() || plugin.status.as_deref().is_some_and(|s| s.contains("rev-parse failed")), "{result:?} {:?}", plugin.status);
+    assert!(result.is_err() || plugin.status.as_deref().is_some_and(|s| s.contains(" failed")), "{result:?} {:?}", plugin.status);
 }
 
 #[test]
@@ -4983,5 +4985,140 @@ mod workspace_selector {
         GitLab::default().handle_events(&[Event::VcsChanged("/project".into())], &host.invocation());
 
         assert_eq!(workspace::repositories(&project, "/project").len(), 1, "the window's repository left GitLab");
+    }
+}
+
+/// Check Out Merge Request Branch against a real Git repository: a bare remote with `main` and
+/// `feature` (and an unrelated `other` branch), cloned as the window's repository.
+mod checkout_real_git {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").args(args).current_dir(dir).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "a").env("GIT_AUTHOR_EMAIL", "a@example.com").env("GIT_COMMITTER_NAME", "a").env("GIT_COMMITTER_EMAIL", "a@example.com")
+            .output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// `(root, work)`: the clone is on `main`; `feature` and `other` exist only on the remote.
+    fn fixture(name: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("gitlab-checkout-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("seed")).unwrap();
+        let seed = root.join("seed");
+        git(&seed, &["init", "-q", "-b", "main"]);
+        std::fs::write(seed.join("a.txt"), "one\n").unwrap();
+        git(&seed, &["add", "."]);
+        git(&seed, &["commit", "-qm", "init"]);
+        for branch in ["feature", "other"] {
+            git(&seed, &["checkout", "-qb", branch]);
+            std::fs::write(seed.join(format!("{branch}.txt")), branch).unwrap();
+            git(&seed, &["add", "."]);
+            git(&seed, &["commit", "-qm", branch]);
+            git(&seed, &["checkout", "-q", "main"]);
+        }
+        git(&root, &["clone", "-q", "--bare", "seed", "remote.git"]);
+        git(&root, &["clone", "-q", "--single-branch", "-b", "main", "remote.git", "work"]);
+        let work = std::fs::canonicalize(root.join("work")).unwrap();
+        (root, work)
+    }
+
+    fn host_on(work: &Path, changed_files: u32) -> MockHost {
+        let host = setup();
+        host.set_project_root(Some(work.to_str().unwrap()));
+        host.set_vcs_status(Some(RepositoryStatus { root: work.to_str().unwrap().into(), changed_files, ..status("main") }));
+        let dir = work.to_path_buf();
+        host.on_process("git", move |args, _| {
+            let out = Command::new("git").args(args).current_dir(&dir).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_COMMITTER_NAME", "a").env("GIT_COMMITTER_EMAIL", "a@example.com").output().unwrap();
+            Ok(ProcessOutput { status: out.status.code(), stdout: String::from_utf8_lossy(&out.stdout).into(), stderr: String::from_utf8_lossy(&out.stderr).into() })
+        });
+        host
+    }
+
+    fn run(host: &MockHost) -> Result<Option<String>, Error> {
+        GitLab::default().run_command("checkout-merge-request", &host.invocation(), Some("mr:7"))
+    }
+
+    #[test]
+    fn checks_out_only_that_branch_and_tracks_it() {
+        let (root, work) = fixture("clean");
+        let host = host_on(&work, 0);
+
+        let done = run(&host).unwrap();
+
+        assert_eq!(done.as_deref(), Some("Checked out feature."));
+        assert_eq!(git(&work, &["branch", "--show-current"]), "feature");
+        assert_eq!(git(&work, &["rev-parse", "--abbrev-ref", "feature@{upstream}"]), "origin/feature");
+        let remote_branches = git(&work, &["branch", "-r"]);
+        assert!(!remote_branches.contains("origin/other"), "only the merge request's branch is fetched: {remote_branches}");
+        assert!(host.tasks().iter().any(|task| task.title.starts_with("Checking out !7")), "runs as a task");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_changes_are_stashed_only_when_asked() {
+        let (root, work) = fixture("dirty");
+        std::fs::write(work.join("a.txt"), "edited\n").unwrap();
+        let host = host_on(&work, 1);
+
+        host.answer_next_prompt(Some(&["cancel"]));
+        assert_eq!(run(&host).unwrap().as_deref(), Some("Checkout cancelled. Your changes are untouched."));
+        assert_eq!(git(&work, &["branch", "--show-current"]), "main");
+        assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "edited\n");
+
+        host.answer_next_prompt(Some(&["stash"]));
+        let done = run(&host).unwrap().unwrap();
+        assert!(done.contains("git stash pop"), "{done}");
+        assert_eq!(git(&work, &["branch", "--show-current"]), "feature");
+        assert!(git(&work, &["stash", "list"]).contains("GitLab: before checking out !7"));
+        git(&work, &["checkout", "-q", "main"]);
+        git(&work, &["stash", "pop", "-q"]);
+        assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "edited\n", "nothing is lost");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The list row's context menu sends the web view's `command` operation with the row key.
+    #[test]
+    fn the_row_context_action_checks_out_from_the_list() {
+        let (root, work) = fixture("row");
+        let host = host_on(&work, 0);
+        let mut plugin = GitLab::default();
+        let project = work.to_str().unwrap();
+        let send = |plugin: &mut GitLab, sequence: u64, op: serde_json::Value| {
+            let mut message = serde_json::json!({"channel":"ui-kit","sequence":sequence,"targetView":LIST,"frameId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","project":project});
+            message.as_object_mut().unwrap().extend(op.as_object().unwrap().clone());
+            plugin.handle(LIST, ViewEvent::Message(message.to_string()), &host.invocation()).unwrap();
+            serde_json::from_str::<serde_json::Value>(&host.view_messages().last().unwrap().1).unwrap()
+        };
+        let rendered = send(&mut plugin, 1, serde_json::json!({"op":"render"}));
+        assert!(rendered["model"]["actions"].as_array().unwrap().iter().any(|a| a["id"] == "checkout-merge-request" && a["kind"] == "mr"), "{}", rendered["model"]["actions"]);
+
+        let reply = send(&mut plugin, 2, serde_json::json!({"op":"command","id":"checkout-merge-request","key":"mr:7"}));
+
+        assert!(reply["error"].is_null(), "{reply}");
+        assert_eq!(git(&work, &["branch", "--show-current"]), "feature");
+        assert!(host.notifications().iter().any(|n| n.body.contains("Checked out feature")), "{:?}", host.notifications());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_branch_checked_out_in_another_worktree_offers_that_worktree() {
+        let (root, work) = fixture("worktree");
+        git(&work, &["fetch", "-q", "origin", "feature:feature"]);
+        git(&work, &["worktree", "add", "-q", "../review", "feature"]);
+        let review = std::fs::canonicalize(root.join("review")).unwrap();
+        let host = host_on(&work, 0);
+
+        host.answer_next_prompt(Some(&["ok"]));
+        let done = run(&host).unwrap().unwrap();
+
+        assert!(done.contains("where feature is checked out"), "{done}");
+        assert_eq!(host.opened_projects(), [(review.to_str().unwrap().to_owned(), true)]);
+        assert_eq!(git(&work, &["branch", "--show-current"]), "main");
+        let _ = std::fs::remove_dir_all(root);
     }
 }
