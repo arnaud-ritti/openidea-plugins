@@ -3,7 +3,8 @@
   "views": {
     "merge-requests": "Merge Requests",
     "merge-request": "Details",
-    "gitlab-projects": "Projects"
+    "gitlab-projects": "Projects",
+    "new-merge-request": "New Merge Request"
   },
   "actions": [
     {
@@ -30,6 +31,10 @@
       {
         "id": "gitlab-projects",
         "label": "Projects"
+      },
+      {
+        "id": "new-merge-request",
+        "label": "New Merge Request"
       }
     ]
   },

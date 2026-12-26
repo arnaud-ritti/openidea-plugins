@@ -12,6 +12,10 @@
     {
       "id": "gitlab-projects",
       "label": "Projects"
+    },
+    {
+      "id": "new-merge-request",
+      "label": "New Merge Request"
     }
   ]
 }

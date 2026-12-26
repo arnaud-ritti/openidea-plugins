@@ -5,7 +5,7 @@
 use openidea_plugin::{Error, Invocation, PickItem, Project, host};
 
 use crate::api::{self, MergeRequest};
-use crate::{GitLab, Key, NO_TOKEN, Repo, branch, gitlab_project, safe, window_repository, workspace};
+use crate::{GitLab, Key, Repo, no_token, branch, gitlab_project, safe, window_repository, workspace};
 
 /// The worktree other than `current_root` that has `local` checked out, if any.
 fn other_worktree(project: &Project, local: &str, current_root: &str) -> Result<Option<String>, Error> {
@@ -76,7 +76,7 @@ impl GitLab {
     /// GitLab: Check Out Merge Request Branch, and the list row's Check Out Branch (`key` = `mr:<iid>`).
     pub(crate) fn check_out_merge_request(&mut self, ctx: &Invocation, key: Option<&str>) -> Result<Option<String>, Error> {
         if !host::secret_is_set(api::token()) {
-            return Err(NO_TOKEN.into());
+            return Err(no_token().into());
         }
         let repo = gitlab_project(ctx)?;
         window_repository(&repo, ctx)?;
