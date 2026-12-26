@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.1](https://github.com/arnaud-ritti/openidea-plugins/compare/symfony-v0.5.0...symfony-v0.5.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **symfony:** scan service tags once per document when indexing references ([ab4310d](https://github.com/arnaud-ritti/openidea-plugins/commit/ab4310df5cad0e2d3132181a0ec27cd43a137365))
+* **ui-kit,gitlab:** double click opens merge requests and threads ([7933ba5](https://github.com/arnaud-ritti/openidea-plugins/commit/7933ba535fcbe4ac5f1b767b2f52c888ee0a8114))
+
 ## [0.5.0](https://github.com/arnaud-ritti/openidea-plugins/compare/symfony-v0.4.0...symfony-v0.5.0) (2026-11-24)
 
 

@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.6.0](https://github.com/arnaud-ritti/openidea-plugins/compare/gitlab-v0.5.0...gitlab-v0.6.0) (2026-12-26)
+
+
+### Features
+
+* **gitlab:** add New Merge Request tab with create form ([d7d63ac](https://github.com/arnaud-ritti/openidea-plugins/commit/d7d63acf19564fffe691f3b2ef9218e1e8b60ae5))
+* **gitlab:** check out a merge request's branch from its row ([bec4a50](https://github.com/arnaud-ritti/openidea-plugins/commit/bec4a5082090ef5b834f50d9094aa9d35d1c1506))
+
+
+### Bug Fixes
+
+* **gitlab:** approve a self-hosted server in Settings with net:setting:server ([#36](https://github.com/arnaud-ritti/openidea-plugins/issues/36)) ([63fbbdb](https://github.com/arnaud-ritti/openidea-plugins/commit/63fbbdba634c72cff1062118e29fb64f6dd0bc95)), refs [#30](https://github.com/arnaud-ritti/openidea-plugins/issues/30)
+* **gitlab:** drop inline Markdown markup from thread titles ([af3139a](https://github.com/arnaud-ritti/openidea-plugins/commit/af3139a4b20f70f87e15e65eae07771bca9e42e3))
+* **gitlab:** hide HTML comments in thread titles and comments ([a8e4d7a](https://github.com/arnaud-ritti/openidea-plugins/commit/a8e4d7ab4fafa44026c46083b7896f752f573082))
+* **gitlab:** report a non-HTTPS server setting instead of silently using gitlab.com ([56a9cf7](https://github.com/arnaud-ritti/openidea-plugins/commit/56a9cf72370d50461c4b918d8c58b76575a69b62))
+* **gitlab:** say which server to set on first run ([6c199f9](https://github.com/arnaud-ritti/openidea-plugins/commit/6c199f9128922159f0aefc3f42194b6ee69ab68f))
+* **gitlab:** stay within the host's call limit in large repositories ([a4340a8](https://github.com/arnaud-ritti/openidea-plugins/commit/a4340a8775db62f71b306e5545f3a5c088354c33)), refs [#32](https://github.com/arnaud-ritti/openidea-plugins/issues/32)
+* **ui-kit,gitlab:** double click opens merge requests and threads ([7933ba5](https://github.com/arnaud-ritti/openidea-plugins/commit/7933ba535fcbe4ac5f1b767b2f52c888ee0a8114))
+
 ## [0.5.0](https://github.com/arnaud-ritti/openidea-plugins/compare/gitlab-v0.4.0...gitlab-v0.5.0) (2026-11-24)
 
 

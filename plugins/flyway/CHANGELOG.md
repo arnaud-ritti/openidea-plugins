@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/arnaud-ritti/openidea-plugins/compare/flyway-v0.5.0...flyway-v0.5.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **ui-kit,gitlab:** double click opens merge requests and threads ([7933ba5](https://github.com/arnaud-ritti/openidea-plugins/commit/7933ba535fcbe4ac5f1b767b2f52c888ee0a8114))
+
 ## [0.5.0](https://github.com/arnaud-ritti/openidea-plugins/compare/flyway-v0.4.0...flyway-v0.5.0) (2026-11-24)
 
 
