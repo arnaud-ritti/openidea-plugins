@@ -9,6 +9,7 @@ mod markdown;
 mod attributes;
 mod branch;
 mod fork_checkout;
+mod checkout;
 mod ci;
 mod ci_data;
 mod content_tabs;
@@ -1378,7 +1379,7 @@ impl GitLab {
             "checkout" => {
                 window_repository(repo, ctx)?;
                 let project = ctx.project().ok_or("No project is open.")?;
-                branch::checkout(&project, &repo.remote, mr).map_err(|e| match e {
+                checkout::check_out(&project, repo, mr).map(|done| done.unwrap_or_else(|| "Nothing was checked out.".into())).map_err(|e| match e {
                     Error::Denied(_) => ui_kit::denied::message("Checking out a branch", "process:git", "GitLab").into(),
                     e => e,
                 })
@@ -1672,6 +1673,7 @@ impl Plugin for GitLab {
             }
             "edit-merge-request" => return self.edit_merge_request(ctx),
             "checkout-source-cli" => return self.checkout_source_cli(ctx),
+            "checkout-merge-request" => return self.check_out_merge_request(ctx, arg),
             "rerequest-review" => { self.rerequest_review(ctx)?; return Ok(None); },
             "show-branch-merge-request" => {
                 // The command is about the window's branch, so the panel follows the window's repository again.
@@ -1746,7 +1748,7 @@ impl GitLab {
     /// The merge request the commands act on in `repo`: the one selected in its list, else the
     /// current branch's when `repo` is the window's repository. A selection made in another
     /// repository is never reused, since equal iids name different merge requests there.
-    fn command_target(&self, repo: &Repo) -> Result<u64, Error> {
+    pub(crate) fn command_target(&self, repo: &Repo) -> Result<u64, Error> {
         let in_scope = storage::get(SELECTED_SCOPE_KEY)?.as_deref() == Some(selection_scope(repo).as_str());
         let selected = Self::selected().filter(|_| in_scope);
         let branch_iid = self.branch.as_ref().filter(|b| workspace::same_root(&b.root, &repo.status.root)).and_then(|b| b.mr.as_ref()).map(|mr| mr.iid);

@@ -178,6 +178,22 @@ pub fn local_branch(mr: &MergeRequest) -> String {
     }
 }
 
+/// Makes `remote`'s fetch refspecs cover `branch` when they don't (a single-branch or narrowed clone,
+/// common for large repositories): otherwise Git refuses it as an upstream, and later fetches skip it.
+fn track_on_fetch(project: &Project, remote: &str, branch: &str) -> Result<(), Error> {
+    let output = git(project, &["config", "--get-all", &format!("remote.{remote}.fetch")])?;
+    let wanted = format!("refs/heads/{branch}:refs/remotes/{remote}/{branch}");
+    let covered = output.stdout.lines().map(|spec| spec.trim().trim_start_matches('+')).any(|spec| {
+        spec == wanted || spec == format!("refs/heads/*:refs/remotes/{remote}/*")
+    });
+    // A missing key (status 1) is no refspec at all; the mock and older setups answer nothing.
+    if covered || output.stdout.trim().is_empty() {
+        return Ok(());
+    }
+    git_ok(project, &["remote", "set-branches", "--add", "--", remote, branch])?;
+    Ok(())
+}
+
 /// Fetches and checks out `mr`'s branch from `remote` (the target project).
 /// `git checkout` reads a name after `--` as a path, so the checked names pass [`safe::ref_name`] instead.
 pub fn checkout(project: &Project, remote: &str, mr: &MergeRequest) -> Result<String, Error> {
@@ -196,13 +212,14 @@ pub fn checkout(project: &Project, remote: &str, mr: &MergeRequest) -> Result<St
         {
             return Ok(format!("Left {local} unchanged."));
         }
-        git_ok(project, &["fetch", "--", remote, &format!("+refs/merge-requests/{}/head:refs/heads/{local}", mr.iid)])?;
+        git_ok(project, &["fetch", "--no-tags", "--", remote, &format!("+refs/merge-requests/{}/head:refs/heads/{local}", mr.iid)])?;
         git_ok(project, &["checkout", &local])?;
         return Ok(format!("Checked out {local}."));
     }
 
     let tracking = format!("{remote}/{local}");
-    git_ok(project, &["fetch", "--", remote, &format!("+refs/heads/{local}:refs/remotes/{tracking}")])?;
+    track_on_fetch(project, remote, local.as_str())?;
+    git_ok(project, &["fetch", "--no-tags", "--", remote, &format!("+refs/heads/{local}:refs/remotes/{tracking}")])?;
 
     let exists = branch_exists(project, &local)?;
     if !exists {
