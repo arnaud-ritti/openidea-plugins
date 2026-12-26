@@ -3,7 +3,7 @@
     "server": {
       "type": "string",
       "title": "GitLab server",
-      "description": "HTTPS URL of a self-hosted server; leave empty for https://gitlab.com. The IDE asks you to approve a self-hosted server on first use.",
+      "description": "HTTPS URL of a self-hosted server, for example https://gitlab.example.com; leave empty for https://gitlab.com. Allow net:setting:server under Permissions first: OpenIDEA then asks you to approve the host when you apply this value.",
       "default": ""
     },
     "editorReview": {

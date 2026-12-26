@@ -4,7 +4,7 @@ GitLab merge requests in OpenIDEA. List them, follow their timeline, review the 
 
 ## Requirements
 
-- OpenIDEA with plugin API 1.14 or newer.
+- OpenIDEA 0.1.54 or newer (plugin API 1.18).
 - A gitlab.com account, or a self-hosted GitLab served over HTTPS.
 - A personal access token with the `api` and `read_user` scopes.
 - A project with a git remote on that server (`https://`, `ssh://` or `git@gitlab.com:`). When several remotes point there, `origin` wins.
@@ -16,7 +16,7 @@ GitLab merge requests in OpenIDEA. List them, follow their timeline, review the 
 1. Install the plugin ([how](../../README.md#install-a-plugin)).
 2. Run **GitLab: Create Access Token** (or click **Create Access Token** in the GitLab tool window). It opens GitLab's token page with the name `OpenIDEA GitLab` and the `api` and `read_user` scopes filled in.
 3. Paste the token into Settings › Plugins › GitLab (**GitLab personal access token**).
-4. Self-hosted GitLab: set **GitLab server** to its HTTPS URL. The IDE asks you to approve the host on first use.
+4. Self-hosted GitLab: in Settings › Plugins › GitLab, under **Permissions**, allow `net:setting:server`. Then set **GitLab server** to its HTTPS URL (for example `https://gitlab.example.com`) and click **Allow** when OpenIDEA asks to approve the host. If the server was already set, click **Approve** next to the host under **Permissions** instead. The first request asks once more before your token is sent there.
 5. Open the **GitLab** tool window (left). Your merge requests appear; select one to see its details.
 
 ## Features
@@ -224,7 +224,7 @@ Settings › Plugins › GitLab.
 | GitLab personal access token | `token` (secret) | — | The token for gitlab.com or your server (`api`, `read_user`). |
 | Secondary GitLab.com personal access token | `secondary-token` (secret) | — | Optional second account. |
 | GitLab.com account slot | `accountSlot` | `primary` | Which token to use: `primary` or `secondary`. |
-| GitLab server | `server` | empty (`https://gitlab.com`) | HTTPS URL of a self-hosted GitLab. Approved on first use. |
+| GitLab server | `server` | empty (`https://gitlab.com`) | HTTPS URL of a self-hosted GitLab. Its host is approved through `net:setting:server`. |
 | Show the current branch's unresolved merge request threads in the editor | `editorReview` | `true` | Threads as gutter markers and problems. |
 | Edit and delete your own comments and react with emoji in the merge request details | `noteActions` | `true` | Comment actions in **Details**. |
 | Show the commits of the selected merge request and each commit's changes | `commitsView` | `true` | The **Commits** section. |
@@ -247,7 +247,8 @@ Optional permissions are off until you allow them in Settings › Plugins › Gi
 | `events` | Status bar item and threads in the editor | Neither is shown. |
 | `process:git` | **Check Out Branch**, worktrees, clone, **Share Project**, Viewed tracking, reading the remotes of child repositories | Those actions fail with a message to allow git. Viewed compares with the head commit. Child repositories aren't found. |
 | `process:glab` | **Follow Job Log (glab)**, **Check Out Merge Request Source (glab)…** | Those actions fail. |
-| `net:ask` | A self-hosted server set in **GitLab server** | Only gitlab.com works. |
+| `net:setting:server` | The self-hosted server set in **GitLab server**, approved once in Settings. Works everywhere: the GitLab window, the status bar and commands. | Only gitlab.com works, unless `net:ask` is allowed. |
+| `net:ask` | The same server, approved in a dialog the first time a command reaches it. Fallback for when `net:setting:server` is off. | Only gitlab.com works, unless `net:setting:server` is allowed. The GitLab window and the status bar can't show this dialog. |
 
 The token is added to requests by the IDE; the plugin never reads it ([how tokens work](../../README.md#tokens-and-secrets)).
 
@@ -258,7 +259,9 @@ The token is added to requests by the IDE; the plugin never reads it ([how token
 | "Enter a GitLab personal access token…" | Run **GitLab: Create Access Token**, then paste the token in Settings › Plugins › GitLab. |
 | "GitLab rejected the access token." (401) | The token is wrong, expired or missing `api` / `read_user`. Make a new one. Check **GitLab.com account slot** points at the token you set. |
 | "The repository has no remote on the configured GitLab server…" | Click **Share Project on GitLab…** to publish it, add a remote on your GitLab server, or set **GitLab server** to match your remote. Plain-HTTP servers aren't supported. |
-| A self-hosted server isn't used | The value must be an HTTPS URL; an invalid value falls back to gitlab.com. Approve the host when asked (revocable in Settings › Plugins). |
+| A self-hosted server isn't used | The value must be an HTTPS URL; an invalid value falls back to gitlab.com. |
+| "OpenIDEA has not allowed the GitLab plugin to connect to … yet" or "permission denied: net:… is not granted" | In Settings › Plugins › GitLab, under **Permissions**, allow `net:setting:server` and click **Approve** next to your server's host. |
+| "Token not sent to … yet" | Open the GitLab window or run a GitLab command, and confirm sending the token to your server. |
 | "Checking out a branch needs the process:git permission. Allow it in Settings › Plugins › GitLab." (or "Adding a worktree needs…") | Allow `process:git`. |
 | "… needs GitLab CLI glab 1.x (found …)" | Install glab 1.x, sign in with `glab auth login`, and allow `process:glab`. |
 | "The commit list is off" / "The pipeline view is off" | Turn on `commitsView` / `pipelineView` in Settings › Plugins › GitLab. |
@@ -296,7 +299,8 @@ More: [repository troubleshooting](../../README.md#troubleshooting).
 
 - REST API under `https://gitlab.com/api/v4` (or `<server>/api/v4`). `https://gitlab.com/api/graphql` is used for Mark as Draft / Mark as Ready.
 - The IDE puts the token in the `Authorization` header; the plugin only gets secret placeholders.
-- A self-hosted server uses `net:ask`, revocable under Settings › Plugins.
+- A self-hosted server uses `net:setting:server`: OpenIDEA derives the host from **GitLab server** and asks you to approve it when you apply the value; changing the value needs a new approval, and clearing it drops the approval. `net:ask` remains as a fallback for commands. Both are revocable under Settings › Plugins.
+- `net:setting:server` needs plugin API 1.18, so this version requires OpenIDEA 0.1.54 or newer.
 - Lists are read page by page: merge requests 50 per page, projects 100 per page, up to 10 pages each. All the lists of one command or refresh share a 35 s budget; lists after it are partial or empty.
 
 ### Input checks

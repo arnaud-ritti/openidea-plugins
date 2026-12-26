@@ -6,12 +6,13 @@ authors = ["Arnaud Ritti <arnaud.ritti@gmail.com>"]
 homepage = "https://github.com/arnaud-ritti/openidea-plugins/tree/main/plugins/gitlab"
 license = "MIT"
 change-notes = """\
-Next release: The status bar merge request opens a menu to show it or open it on GitLab, a Repository button picks the panel's repository, and Open on GitLab and Copy Link follow the Project view selection and the repository containing it; Details moves secondary actions into More…, says when you cannot merge, offers Share Project without a GitLab remote, and unresolved threads get their own gutter icon. Asks before sending your token to a new self-hosted server, before a fork checkout overwrites a local branch and before Rebase Merge Request (was Update Merge Request Branch), and Merge names squash and branch deletion; draft and diff comments no longer fail on unused line numbers, added and deleted files open in the diff viewer, and .gitlab-ci.yml completion and empty threads no longer crash; links to branches named with # or ? work, and glab checkout accepts any glab 1.x; row commands say what to select and stay disabled until then, and permission messages are clearer. \
+Next release: A self-hosted server is approved once in Settings (allow net:setting:server, then approve the host) and then works from the GitLab window and the status bar, which could not ask for it before; a refused host now names the permission to allow. Needs OpenIDEA 0.1.54 (plugin API 1.18) or newer. \
+0.5.0: The status bar merge request opens a menu, a Repository button picks the panel's repository, and Open on GitLab and Copy Link follow the selection; Details moves secondary actions into More…; asks before sending your token to a new self-hosted server, before a fork checkout overwrites a local branch and before Rebase Merge Request; fixes for comments, diffs, CI completion and links. \
 0.3.0: commits, pipelines and job details with retry and cancel, snippet and merge request forms, self-hosted HTTPS servers. \
 0.2.0: Merge Request window sections, distinct window icons and plugin icon."""
 categories = ["vcs"]
 icon = "icon.svg"
-engines.openidea = "^1.14"
+engines.openidea = "^1.18"
 wasm = "dist/plugin.wasm"
 activation = ["on-view:merge-requests", "on-event:vcs-changed", "on-event:file-opened", "on-event:file-saved", "on-file:**/.gitlab-ci.yml", "on-file:**/*.gitlab-ci.yml"]
 
@@ -20,8 +21,9 @@ required = ["vcs.read", "editor.read", "net:gitlab.com", "secrets", "storage"]
 # clipboard: Copy Link and the snippet URL. project.read: jump to a line, review threads in the editor,
 # and find the GitLab repositories of a multi-repository workspace for the Repository picker.
 # events: the current branch's merge request. process:git: check out, clone, share, and read the remotes of child repositories.
-optional = ["clipboard", "project.read", "events", "process:git", "process:glab", "net:ask"]
-# net:ask: a self-hosted HTTPS server set in the server setting, approved on first use.
+optional = ["clipboard", "project.read", "events", "process:git", "process:glab", "net:setting:server", "net:ask"]
+# net:setting:server: the self-hosted HTTPS server of the server setting, approved in Settings (API 1.18); it then
+# works from the GitLab window and the status bar too. net:ask: the same server approved on first use, from commands only.
 
 [[contributes.markerIcons]]
 id = "thread"

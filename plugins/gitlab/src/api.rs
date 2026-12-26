@@ -419,7 +419,9 @@ pub(crate) fn authorization(server_origin: &str) -> Result<String, Error> {
 
     let host_name = server_host();
     if !INTERACTIVE.get() {
-        return Err(Error::Invalid(format!("Token not sent to {host_name}. Confirm it from a GitLab command or view first.")));
+        return Err(Error::Invalid(format!(
+            "Token not sent to {host_name} yet. Open the GitLab window or run a GitLab command once to confirm sending it there."
+        )));
     }
 
     let body = format!("Your GitLab access token will be sent to {server_origin} with every request.");
@@ -444,6 +446,27 @@ impl Drop for Interactive {
     }
 }
 
+/// Why a request to the server was refused, and where to allow it. A self-hosted server is allowed
+/// through `net:setting:server`: the host is approved in Settings and then works everywhere,
+/// including the status bar lookup and the GitLab window, which `net:ask` can't ask from.
+pub(crate) fn host_not_allowed() -> String {
+    let host = server_host();
+    match server() == DEFAULT_SERVER {
+        true => ui_kit::denied::message("Reaching GitLab", "net:gitlab.com", "GitLab"),
+        false => format!(
+            "OpenIDEA has not allowed the GitLab plugin to connect to {host} yet. In Settings › Plugins › GitLab, under Permissions, allow net:setting:server, then click Approve next to {host}."
+        ),
+    }
+}
+
+/// [`host::fetch`] with a refused host turned into [`host_not_allowed`].
+fn fetch(request: &HttpRequest) -> Result<openidea_plugin::HttpResponse, Error> {
+    host::fetch(request).map_err(|e| match e {
+        Error::Denied(capability) if capability.starts_with("net") => Error::Invalid(host_not_allowed()),
+        other => other,
+    })
+}
+
 fn send(method: &str, url: String, body: Option<Value>) -> Result<Value, Error> {
     if CALLBACK_DEADLINE.get().is_some() && method!="GET" {return Err("Snapshot callbacks permit GET reads only.".into());}
     let mut request = HttpRequest {
@@ -459,7 +482,7 @@ fn send(method: &str, url: String, body: Option<Value>) -> Result<Value, Error> 
         request.body = Some(body.to_string().into_bytes());
     }
 
-    let response = host::fetch(&request)?;
+    let response = fetch(&request)?;
     require_callback_read_budget()?;
     let text = response.text();
 
@@ -680,7 +703,7 @@ impl Project<'_> {
             body: None,
             timeout_ms: Some(callback_timeout_ms(20_000)?),
         };
-        let response = host::fetch(&request)?;
+        let response = fetch(&request)?;
         require_callback_read_budget()?;
 
         match response.status {
@@ -716,7 +739,7 @@ impl Project<'_> {
         let timeout_ms=DEADLINE.get().map(|deadline|deadline.saturating_sub(now_secs()).saturating_mul(1000).min(20_000) as u32).unwrap_or(20_000);
         if timeout_ms==0 {return Err("Job trace request budget exhausted; retry explicitly.".into());}
         let timeout_ms=callback_timeout_ms(timeout_ms)?;
-        let response=host::fetch(&HttpRequest{method:"GET".into(),url:format!("{}/api/v4{}",server(),self.path(&format!("/jobs/{job_id}/trace"))),headers:vec![("Authorization".into(),authorization(&server())?)],body:None,timeout_ms:Some(timeout_ms)}).map_err(|e|match e {Error::Denied(_)=>Error::Invalid(ui_kit::denied::message("Loading the job log",&format!("net:{}",server_host()),"GitLab")),_=>Error::Failed("Job trace request failed. Retry explicitly.".into())})?;
+        let response=host::fetch(&HttpRequest{method:"GET".into(),url:format!("{}/api/v4{}",server(),self.path(&format!("/jobs/{job_id}/trace"))),headers:vec![("Authorization".into(),authorization(&server())?)],body:None,timeout_ms:Some(timeout_ms)}).map_err(|e|match e {Error::Denied(_)=>Error::Invalid(host_not_allowed()),_=>Error::Failed("Job trace request failed. Retry explicitly.".into())})?;
         require_read_budget()?;
         if response.status!=200 {return Err(Error::Failed(format!("Job trace unavailable (HTTP {}). Retry explicitly or open on GitLab.",response.status)));}
         if response.body.len()>1<<20 {return Err("Job trace exceeds the 1 MiB plugin acceptance limit; host transfer cap is 8MiB.".into());}
@@ -1037,6 +1060,20 @@ mod tests {
         let _interactive = Interactive::start();
         rest("GET", "/user", None).unwrap();
         assert_eq!(host.requests().len(), 1);
+    }
+
+    #[test]
+    fn a_self_hosted_server_the_ide_refused_says_which_permission_to_allow() {
+        let host = openidea_plugin::mock::MockHost::install().with_capabilities(&["net:gitlab.com", "secrets", "storage"]);
+        host.set_secret(TOKEN, "glpat-x");
+        host.set_setting("server", "\"https://gitlab.example.com\"");
+        storage::set(TOKEN_ORIGIN_KEY, "https://gitlab.example.com").unwrap();
+
+        let error = rest("GET", "/user", None).unwrap_err().to_string();
+
+        assert!(error.contains("net:setting:server"), "{error}");
+        assert!(error.contains("Approve next to gitlab.example.com"), "{error}");
+        assert!(!error.contains("permission denied"), "{error}");
     }
 
     #[test]
