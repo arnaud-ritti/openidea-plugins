@@ -28,6 +28,9 @@
   "project_free_buttons": [
     "new-token"
   ],
+  "activate_expandable": [
+    "merge-requests"
+  ],
   "context_buttons": {
     "merge-requests": [],
     "merge-request": [

@@ -80,6 +80,10 @@ struct Config {
     toolbar_icon_buttons: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(default)]
     toolbar_groups: std::collections::BTreeMap<String, Vec<ToolbarGroup>>,
+    /// Tree views whose expandable rows open (activate) on double click and Enter instead of
+    /// expanding; the chevron and the arrow keys still expand them.
+    #[serde(default)]
+    activate_expandable: Vec<String>,
     #[serde(default)]
     group: Option<Group>,
 }
@@ -585,7 +589,7 @@ pub fn handle_with_actions<T: Plugin + Views>(plugin: &mut T, view: &str, event:
             .map(|a|json!({"id":a.id,"label":a.label,"kind":a.kind,"keys":a.keys,"icon":a.icon,"replacesOpen":a.replaces_open})).collect());
         Ok(json!({"title":title,"plugin":config.title,"uiLanguage":config.ui_language,"body":body(model.body),"status":model.status,
             "toolbar":model.toolbar.iter().map(|b|json!({"key":b.id,"label":b.label,"icon":b.icon,"enabled":b.enabled})).collect::<Vec<_>>(),
-            "actions":actions,"fieldActions":config.field_actions,"contextButtons":config.context_buttons.get(view),"iconButtons":config.toolbar_icon_buttons.get(view),"toolbarGroups":config.toolbar_groups.get(view),
+            "actions":actions,"fieldActions":config.field_actions,"contextButtons":config.context_buttons.get(view),"iconButtons":config.toolbar_icon_buttons.get(view),"toolbarGroups":config.toolbar_groups.get(view),"activateExpandable":config.activate_expandable.iter().any(|v| v == view),
             "activeView":view,"viewTabs":config.group_for(&physical).map(|group| &group.tabs)}))
     })();
     let answer = match result {

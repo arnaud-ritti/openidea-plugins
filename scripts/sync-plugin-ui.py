@@ -136,6 +136,8 @@ def config(manifest, package):
     if field_actions.exists(): result['field_actions'] = json.loads(field_actions.read_text())
     toolbar_icon_buttons = package/'src/ui_toolbar_icon_buttons.json'
     if toolbar_icon_buttons.exists(): result['toolbar_icon_buttons'] = json.loads(toolbar_icon_buttons.read_text())
+    activate_expandable = package/'src/ui_activate_expandable.json'
+    if activate_expandable.exists(): result['activate_expandable'] = json.loads(activate_expandable.read_text())
     toolbar_groups = package/'src/ui_toolbar_groups.json'
     if toolbar_groups.exists(): result['toolbar_groups'] = json.loads(toolbar_groups.read_text())
     context_buttons = package/'src/ui_context_buttons.json'
