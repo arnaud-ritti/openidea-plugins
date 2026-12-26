@@ -4615,6 +4615,16 @@ mod grouped_ui_parity_tests {
         assert!(stale["error"].is_string());assert_eq!(host.opened_urls().len(),1);
         assert!(host.view_messages().iter().all(|(view,_)|view==LIST));
     }
+
+    #[test]
+    fn token_setup_refuses_a_plain_http_server_instead_of_opening_gitlab_com() {
+        let host=MockHost::install().with_capabilities(&["storage"]);host.set_project_root(None);
+        host.set_setting("server","\"http://git.corp.test\"");
+        let mut plugin=GitLab::default();
+        let error=plugin.handle(LIST,ViewEvent::Button("new-token".into()),&host.invocation()).expect_err("a plain-http server must refuse token setup instead of opening gitlab.com");
+        assert!(error.to_string().contains("HTTPS"),"{error}");
+        assert!(host.opened_urls().is_empty(),"{:?}",host.opened_urls());
+    }
 }
 
 #[test]

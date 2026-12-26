@@ -14,20 +14,48 @@ use crate::safe;
 
 const DEFAULT_SERVER: &str = "https://gitlab.com";
 
-/// The `server` setting: an HTTPS origin (optionally with a path prefix), else gitlab.com. A host other than
-/// gitlab.com is approved on first use through `net:ask`.
-// ponytail: an invalid value falls back to gitlab.com; plain-http instances need setting-derived net.http grants upstream.
+/// A `server` value the plugin may talk to: an HTTPS origin (optionally with a path prefix), without
+/// credentials, query or fragment.
+fn plain_https_origin(value: &str) -> bool {
+    let Ok(url) = url::Url::parse(value) else { return false; };
+    url.scheme() == "https" && url.host_str().is_some() && url.username().is_empty() && url.password().is_none()
+        && url.query().is_none() && url.fragment().is_none()
+}
+
+/// The `server` setting resolved for display and URL building: an HTTPS origin, else gitlab.com. A host other
+/// than gitlab.com is approved on first use through `net:ask`. Anything that acts on the server (token setup,
+/// API requests) must check `server_setting_error` first, so a misconfigured value is reported instead of
+/// silently talking to gitlab.com.
 pub fn server() -> String {
     let configured = host::setting_string("server").unwrap_or_default();
     let Ok(url) = url::Url::parse(configured.trim()) else {
         return DEFAULT_SERVER.to_owned();
     };
-    let plain = url.scheme() == "https" && url.host_str().is_some() && url.username().is_empty() && url.password().is_none()
-        && url.query().is_none() && url.fragment().is_none();
-    match plain {
+    match plain_https_origin(configured.trim()) {
         true => url.as_str().trim_end_matches('/').to_owned(),
         false => DEFAULT_SERVER.to_owned(),
     }
+}
+
+/// A configured `server` the plugin refuses to act on: non-empty and not an HTTPS origin. Empty keeps the
+/// gitlab.com default; every action and API request reports this instead of sending the token or the
+/// requests to gitlab.com.
+// ponytail: plain-http instances need setting-derived net.http grants upstream; until then they are refused.
+pub(crate) fn server_setting_error() -> Option<String> {
+    let configured = host::setting_string("server").unwrap_or_default();
+    let trimmed = configured.trim();
+    if trimmed.is_empty() || plain_https_origin(trimmed) {
+        return None;
+    }
+    Some("GitLab server must be a valid HTTPS URL; plain HTTP and other values are not supported. Fix it in Settings › Plugins › GitLab.".into())
+}
+
+/// Opens the access-token page of the resolved server, refusing a misconfigured `server` setting first.
+pub fn open_token_page() -> Result<(), Error> {
+    if let Some(message) = server_setting_error() {
+        return Err(Error::Invalid(message));
+    }
+    host::open_url(&new_token_url())
 }
 
 pub fn server_host() -> String {
@@ -412,6 +440,9 @@ const TOKEN_ORIGIN_KEY: &str = "token-origin";
 /// The IDE fills the placeholder; the plugin never sees the token. The token is for gitlab.com: any other server
 /// must be confirmed once (and again whenever it changes), and only from a command or view event, never a provider.
 pub(crate) fn authorization(server_origin: &str) -> Result<String, Error> {
+    if let Some(message) = server_setting_error() {
+        return Err(Error::Invalid(message));
+    }
     let bearer = format!("Bearer {{{{secret:{}}}}}", token());
     if server_origin == DEFAULT_SERVER || storage::get(TOKEN_ORIGIN_KEY)?.as_deref() == Some(server_origin) {
         return Ok(bearer);
@@ -1148,6 +1179,32 @@ mod tests {
         for value in ["", "not a url", "http://git.corp.test", "https://user:pw@git.corp.test", "https://git.corp.test/?x=1"] {
             host.set_setting("server", &format!("{value:?}"));
             assert_eq!(server(), "https://gitlab.com", "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_plain_http_server_setting_refuses_api_requests_instead_of_sending_them_to_gitlab_com() {
+        let host = openidea_plugin::mock::MockHost::install().with_capabilities(&["storage"]);
+        for value in ["not a url", "http://git.corp.test", "https://user:pw@git.corp.test", "https://git.corp.test/?x=1"] {
+            host.set_setting("server", &format!("{value:?}"));
+            let error = authorization(&server()).expect_err("{value:?} must refuse API requests");
+            assert!(matches!(error, Error::Invalid(_)), "{error:?}");
+            assert!(error.to_string().contains("HTTPS"), "{value:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_non_https_server_setting_is_reported_and_an_empty_or_https_one_passes() {
+        let host = openidea_plugin::mock::MockHost::install();
+        for value in ["not a url", "http://git.corp.test", "https://user:pw@git.corp.test", "https://git.corp.test/?x=1"] {
+            host.set_setting("server", &format!("{value:?}"));
+            let message = server_setting_error().unwrap_or_else(|| panic!("{value:?} must be reported"));
+            assert!(message.contains("HTTPS"), "{value:?}: {message}");
+            assert!(message.contains("Settings › Plugins › GitLab"), "{value:?}: {message}");
+        }
+        for value in ["", "https://git.corp.test:8443/"] {
+            host.set_setting("server", &format!("{value:?}"));
+            assert_eq!(server_setting_error(), None, "{value:?}");
         }
     }
 
