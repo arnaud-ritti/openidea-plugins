@@ -195,7 +195,7 @@ fn without_a_token_the_views_ask_for_one() {
 
     let view = plugin.render(LIST, None, &host.invocation()).unwrap();
 
-    assert_eq!(view.body, Body::Message(NO_TOKEN.into()));
+    assert_eq!(view.body, Body::Message(no_token()));
     assert!(host.requests().is_empty());
 }
 
@@ -5016,4 +5016,41 @@ fn thread_titles_skip_html_comments() {
     let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
     assert!(labels.contains(&"Possible null dereference in parse"), "{labels:?}");
     assert!(!labels.iter().any(|label| label.contains("<!--")), "{labels:?}");
+}
+
+/// What a new user sees before the plugin can work: which server, which setting.
+mod first_run {
+    use super::*;
+
+    #[test]
+    fn without_a_token_the_panel_names_the_server_and_the_setting() {
+        let host = MockHost::install().with_capabilities(CAPS);
+        let view = GitLab::default().render(LIST, None, &host.invocation()).unwrap();
+        let Body::Message(text) = &view.body else { panic!("{view:?}") };
+        assert!(text.contains("on gitlab.com") && text.contains("set GitLab server there first"), "{text}");
+        assert!(view.toolbar.iter().any(|button| button.id == "new-token"));
+
+        host.set_setting("server", "\"https://gitlab.example.com\"");
+        let view = GitLab::default().render(LIST, None, &host.invocation()).unwrap();
+        let Body::Message(text) = &view.body else { panic!("{view:?}") };
+        assert!(text.contains("on gitlab.example.com"), "{text}");
+    }
+
+    #[test]
+    fn a_remote_on_another_host_says_which_server_to_set() {
+        let host = setup();
+        host.set_vcs_remotes(&[("upstream", "git@github.com:x/y.git"), ("origin", "git@gitlab.example.com:g/p.git")]);
+        let view = GitLab::default().render(LIST, None, &host.invocation()).unwrap();
+        let Body::Message(text) = &view.body else { panic!("{view:?}") };
+        assert_eq!(
+            text,
+            "The remote origin is on gitlab.example.com, but the GitLab server setting is gitlab.com. \
+If gitlab.example.com is your GitLab, set GitLab server to https://gitlab.example.com in Settings › Plugins › GitLab."
+        );
+
+        host.set_vcs_remotes(&[("origin", "git@github.com:x/y.git")]);
+        let view = GitLab::default().render(LIST, None, &host.invocation()).unwrap();
+        let Body::Message(text) = &view.body else { panic!("{view:?}") };
+        assert_eq!(text, NO_REMOTE, "a GitHub remote is not a GitLab server");
+    }
 }

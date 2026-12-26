@@ -105,7 +105,7 @@ impl GitLab {
             return Err("Open snapshots from the packaged Merge Request view in this window.".into());
         }
         if !host::secret_is_set(api::token()) {
-            return Err(crate::NO_TOKEN.into());
+            return Err(crate::no_token().into());
         }
         let repo = gitlab_project(ctx)?;
         let iid = self.checked_selection(&repo, ctx)?;

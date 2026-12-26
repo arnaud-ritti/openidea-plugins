@@ -256,7 +256,8 @@ The token is added to requests by the IDE; the plugin never reads it ([how token
 
 | Problem | What to do |
 |---|---|
-| "Enter a GitLab personal access token…" | Run **GitLab: Create Access Token**, then paste the token in Settings › Plugins › GitLab. |
+| "No GitLab access token yet…" | Self-hosted GitLab: set **GitLab server** first, so the token page opens on your server. Then run **GitLab: Create Access Token** and paste the token in Settings › Plugins › GitLab. |
+| "The remote origin is on …, but the GitLab server setting is …" | The repository's remote is on another host than **GitLab server**. If that host is your GitLab, set **GitLab server** to its HTTPS URL. |
 | "GitLab rejected the access token." (401) | The token is wrong, expired or missing `api` / `read_user`. Make a new one. Check **GitLab.com account slot** points at the token you set. |
 | "The repository has no remote on the configured GitLab server…" | Click **Share Project on GitLab…** to publish it, add a remote on your GitLab server, or set **GitLab server** to match your remote. Plain-HTTP servers aren't supported. |
 | A self-hosted server isn't used | The value must be an HTTPS URL; anything else is reported as an error, and nothing falls back to gitlab.com. |

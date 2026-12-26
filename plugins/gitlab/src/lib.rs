@@ -57,7 +57,20 @@ const AS_DRAFT_KEY: &str = "as-draft";
 const EVENTS_KEY: &str = "show-events";
 
 const DETACHED: &str = "HEAD is detached. Check out a branch first.";
-const NO_TOKEN: &str = "Enter a GitLab personal access token (scopes api, read_user) under Settings › Plugins › GitLab.";
+/// The first-run message: which server the token is for, and how to point the plugin at a self-hosted one.
+pub(crate) fn no_token() -> String {
+    let host = api::server_host();
+    match host.as_str() {
+        "gitlab.com" => "No GitLab access token yet. Click Create Access Token to make one on gitlab.com (scopes api and read_user), \
+then paste it into GitLab personal access token in Settings › Plugins › GitLab. \
+For a self-hosted GitLab, set GitLab server there first."
+            .to_owned(),
+        _ => format!(
+            "No GitLab access token yet. Click Create Access Token to make one on {host} (scopes api and read_user), \
+then paste it into GitLab personal access token in Settings › Plugins › GitLab."
+        ),
+    }
+}
 
 /// The original's quick filters, in its order; "assigned" is its default.
 const FILTERS: [(&str, &str); 5] =
@@ -226,6 +239,24 @@ fn window_repository(repo: &Repo, ctx: &Invocation) -> Result<(), Error> {
 const NO_REPOSITORY: &str = "The project is not in a git repository.";
 const NO_REMOTE: &str = "The repository has no remote on the configured GitLab server. \
 Share it on GitLab, clone a project from the Projects tab, or check the GitLab server in Settings › Plugins › GitLab.";
+
+/// Hosts that are never a GitLab server, so a remote there doesn't suggest changing the server setting.
+const NOT_GITLAB: [&str; 4] = ["github.com", "bitbucket.org", "codeberg.org", "dev.azure.com"];
+
+/// When the window's remotes are on another host than the GitLab server setting (a self-hosted
+/// GitLab not set up yet), which host to set: the first remote's, `origin` first.
+pub(crate) fn other_server_message(remotes: &[(String, String)]) -> Option<String> {
+    let current = api::server_host();
+    let (name, host) = remotes
+        .iter()
+        .filter_map(|(name, url)| Some((name, api::remote_host(url)?)))
+        .filter(|(_, host)| *host != current && !NOT_GITLAB.contains(&host.as_str()))
+        .min_by_key(|(name, _)| name.as_str() != "origin")?;
+    Some(format!(
+        "The remote {name} is on {host}, but the GitLab server setting is {current}. \
+If {host} is your GitLab, set GitLab server to https://{host} in Settings › Plugins › GitLab."
+    ))
+}
 
 /// A missing repository or GitLab remote offers Share Project instead of a dead end.
 fn with_share_offer(view: View, message: &str) -> View {
@@ -1546,7 +1577,7 @@ fn selected_files(ctx: &Invocation) -> Vec<(String, String)> {
 
 fn create_snippet(ctx: &Invocation) -> Result<Option<String>, Error> {
     if !host::secret_is_set(api::token()) {
-        return Err(NO_TOKEN.into());
+        return Err(no_token().into());
     }
 
     let mut files = selected_files(ctx);
@@ -1619,7 +1650,7 @@ impl Plugin for GitLab {
             "create-snippet" => return create_snippet(ctx),
             "share-project" => {
                 if !host::secret_is_set(api::token()) {
-                    return Err(NO_TOKEN.into());
+                    return Err(no_token().into());
                 }
 
                 return repo::share(ctx);
@@ -1694,7 +1725,7 @@ impl GitLab {
 
     fn edit_merge_request(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
         if !host::secret_is_set(api::token()) {
-            return Err(NO_TOKEN.into());
+            return Err(no_token().into());
         }
 
         let repo = gitlab_project(ctx)?;
@@ -1711,7 +1742,7 @@ impl GitLab {
     }
 
     fn rerequest_review(&mut self, ctx: &Invocation) -> Result<(), Error> {
-        if !host::secret_is_set(api::token()) {return Err(NO_TOKEN.into());}
+        if !host::secret_is_set(api::token()) {return Err(no_token().into());}
         let repo=gitlab_project(ctx)?;let iid=self.checked_selection(&repo,ctx)?;
         let mr=self.checked_merge_request(&repo,ctx,iid)?;
         if mr.state!="opened" || mr.reviewers.is_empty() {return Err("Select an open merge request with assigned reviewers.".into());}
@@ -1732,7 +1763,7 @@ impl GitLab {
             return Err(Error::NotFound(format!("attribute {attribute}")));
         }
         if !host::secret_is_set(api::token()) {
-            return Err(NO_TOKEN.into());
+            return Err(no_token().into());
         }
         let repo = gitlab_project(ctx)?;
         let iid = self.checked_selection(&repo, ctx)?;
@@ -1803,7 +1834,7 @@ impl GitLab {
     /// Opens a registered exact-head checkout without fetching, adding or switching branches.
     fn open_existing_worktree(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
         if !host::secret_is_set(api::token()) {
-            return Err(NO_TOKEN.into());
+            return Err(no_token().into());
         }
         let repo = gitlab_project(ctx)?;
         let iid = self.checked_selection(&repo, ctx)?;
@@ -1858,7 +1889,7 @@ impl GitLab {
 
     fn open_worktree(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
         if !host::secret_is_set(api::token()) {
-            return Err(NO_TOKEN.into());
+            return Err(no_token().into());
         }
 
         let repo = gitlab_project(ctx)?;
@@ -1886,7 +1917,7 @@ impl GitLab {
 
     fn update_merge_request_branch(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
         if !host::secret_is_set(api::token()) {
-            return Err(NO_TOKEN.into());
+            return Err(no_token().into());
         }
 
         let repo = gitlab_project(ctx)?;
@@ -1922,7 +1953,7 @@ impl GitLab {
 
     fn create_merge_request(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
         if !host::secret_is_set(api::token()) {
-            return Err(NO_TOKEN.into());
+            return Err(no_token().into());
         }
 
         let repo = gitlab_project(ctx)?;
@@ -2403,7 +2434,7 @@ impl Views for GitLab {
         (|| -> Result<View, Error> {
             api::begin_budget();
             if !host::secret_is_set(api::token()) {
-                return Ok(View::message(NO_TOKEN).button(Button::new("new-token", "Create Access Token").icon("external-link")));
+                return Ok(View::message(&no_token()).button(Button::new("new-token", "Create Access Token").icon("external-link")));
             }
 
             if matches!(view, LIST | DETAILS) {

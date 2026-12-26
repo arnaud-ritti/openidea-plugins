@@ -123,7 +123,8 @@ pub fn resolve(project: &Project) -> Result<Repo, Error> {
     let workspace = root.as_deref().map(|root| repositories(project, root)).unwrap_or_default();
     match workspace.as_slice() {
         [only] => Ok(only.clone().into_repo()),
-        [] => Err(if in_repository { crate::NO_REMOTE } else { crate::NO_REPOSITORY }.into()),
+        [] if in_repository => Err(crate::other_server_message(&project.vcs_remotes()?).unwrap_or_else(|| crate::NO_REMOTE.to_owned()).into()),
+        [] => Err(crate::NO_REPOSITORY.into()),
         _ => Err("This workspace has several GitLab repositories. Pick one with Repository in the Merge Requests tab.".into()),
     }
 }
