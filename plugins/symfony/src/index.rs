@@ -1199,9 +1199,16 @@ pub fn yaml_services(path: &str, text: &str, names: &mut impl Sink) {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static TAG_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Byte ranges of the tag names in the `tags:` of YAML services: `- { name: x }`,
 /// `- name: x`, `tags: ['x']` and `- x`. An empty name is an empty range.
 pub(crate) fn yaml_tag_slots(text: &str) -> Vec<(usize, usize)> {
+    #[cfg(test)]
+    TAG_SCANS.set(TAG_SCANS.get() + 1);
     let mut slots = Vec::new();
 
     for key in yaml_keys(text) {
@@ -1348,6 +1355,8 @@ pub(crate) fn scalar_slot(value: &str, base: usize) -> (usize, usize) {
 
 /// Byte ranges of `name="…"` of the `<tag>` elements of service XML.
 pub(crate) fn xml_tag_slots(text: &str) -> Vec<(usize, usize)> {
+    #[cfg(test)]
+    TAG_SCANS.set(TAG_SCANS.get() + 1);
     let visible = blank_xml_comments(text);
 
     xml_tags(&visible, "tag")
@@ -1375,15 +1384,13 @@ pub(crate) fn blank_xml_comments(text: &str) -> String {
     visible
 }
 
-/// The tag name slot containing `at`, in a YAML or XML service file.
-pub(crate) fn tag_slot_at(language: &str, text: &str, at: usize) -> Option<(usize, usize)> {
-    let slots = match language {
+/// Tag name ranges in document order in a YAML or XML service file.
+pub(crate) fn tag_slots(language: &str, text: &str) -> Vec<(usize, usize)> {
+    match language {
         "yaml" => yaml_tag_slots(text),
         "xml" => xml_tag_slots(text),
-        _ => return None,
-    };
-
-    slots.into_iter().find(|&(start, end)| start <= at && at <= end)
+        _ => Vec::new(),
+    }
 }
 
 fn add_tags(path: &str, text: &str, slots: Vec<(usize, usize)>, names: &mut impl Sink) {
