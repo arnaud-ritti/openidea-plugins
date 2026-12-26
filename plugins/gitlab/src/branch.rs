@@ -9,7 +9,7 @@ use openidea_plugin::{Diagnostic, Error, Invocation, LogLevel, Position, Process
 
 use crate::api::{self, Discussion, MergeRequest};
 use crate::sections::Section;
-use crate::{DETAILS, GitLab, first_line, relative_path, review, safe};
+use crate::{DETAILS, GitLab, relative_path, review, safe};
 
 pub const STATUS_ITEM: &str = "merge-request";
 pub(crate) const THREAD_MARKER: &str = "icons/marker-thread.svg";
@@ -57,7 +57,7 @@ fn thread_text(d: &Discussion) -> String {
         n => format!(" ({n} replies)"),
     };
 
-    format!("{}: {}{replies}", first.author.username, first_line(&first.body))
+    format!("{}: {}{replies}", first.author.username, crate::note_line(&first.body))
 }
 
 impl BranchReview {
