@@ -6,7 +6,7 @@ The plugin never connects to a database on its own. It reads migration file name
 
 ## Requirements
 
-- OpenIDEA with plugin API 1.14 or newer.
+- OpenIDEA with plugin API 1.21 or newer (OpenIDEA 0.1.58).
 - To run Flyway commands: the Flyway CLI (`flyway`) or Maven (`mvn`) with the Flyway plugin, on the `PATH` the IDE sees.
 - For the migrations list in the tool window: Flyway 10 or newer (it needs JSON output).
 - For the optional Hibernate schema generator: a JDK (`java`) and the pinned Hibernate runtime. See the [adapter setup](adapters/README.md).
@@ -176,6 +176,8 @@ Find them in Search Everywhere › Actions (⇧⇧) under **Flyway**; bind keys 
 | **Flyway: Cancel Command** | Stops the command running in managed mode. |
 | **Flyway: Review Local Comparison Report…** | Opens a `diffText` JSON report for review. |
 | **Flyway: Generate Offline Hibernate Schema SQL…** | Builds SQL from compiled Hibernate entities. |
+
+**Flyway: Migrate** is also in the context menu of a data source or a schema in the Database tool window. It migrates the database of your Flyway configuration, whichever node you clicked; the confirmation names that database.
 
 Editor actions (⌥⏎): **Create Flyway SQL migration…**, **Create Flyway migration from prepared form…**, **Rename Flyway migration…**, **Save Hibernate schema SQL as migration…**, plus Java/Kotlin migration and callback creation.
 
