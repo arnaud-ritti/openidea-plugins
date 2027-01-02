@@ -14,6 +14,13 @@
       "group": "Static metadata",
       "description": "Checks the shape, defaults, deprecations, hints and project classes in spring-configuration-metadata.json and additional-spring-configuration-metadata.json."
     },
+    "springBoot.autoLoadDependencyMetadata": {
+      "type": "boolean",
+      "title": "Automatically read metadata from dependency JARs",
+      "default": true,
+      "group": "Static metadata",
+      "description": "Reads META-INF/spring-configuration-metadata.json and additional-spring-configuration-metadata.json from cached Maven or Gradle dependencies when the project opens or its build file changes, if the local cache permission is allowed. Reads metadata JSON only; nothing runs and nothing is fetched from the network."
+    },
     "springBoot.checkDriverDependency": {
       "type": "boolean",
       "title": "Hint when the JDBC driver of spring.datasource.url is missing from the build",

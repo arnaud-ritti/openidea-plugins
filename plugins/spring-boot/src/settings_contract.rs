@@ -27,11 +27,16 @@ fn native_pages_preserve_every_legacy_key_type_default_and_keep_runtime_values_o
     }
     assert_eq!(
         migrated.len(),
-        legacy["properties"].as_object().unwrap().len() + 1
+        legacy["properties"].as_object().unwrap().len() + 2
     );
     let run = migrated.get("springBoot.nativeRunProfiles").expect("new opt-in native run setting");
     assert_eq!(run["type"], "boolean");
     assert_eq!(run["default"], false);
+    let auto_load = migrated
+        .get("springBoot.autoLoadDependencyMetadata")
+        .expect("auto-load dependency metadata setting");
+    assert_eq!(auto_load["type"], "boolean");
+    assert_eq!(auto_load["default"], true);
     for (key, field) in legacy["properties"].as_object().unwrap() {
         let migrated = migrated.get(key).expect("legacy key retained");
         assert_eq!(migrated["type"], field["type"], "{key}");

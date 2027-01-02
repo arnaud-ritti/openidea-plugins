@@ -117,6 +117,8 @@ impl BootTools {
             }
             self.live.files.get(&project, budget);
         }
+        self.jars
+            .auto_load(Instant::now() + spring_text::index::COMMAND_BUDGET);
     }
     #[cfg(test)]
     pub(crate) fn warm_live(&mut self, doc: &Document) {
@@ -129,13 +131,26 @@ impl BootTools {
             .update_existing(&project, &doc.path, Some(&doc.text));
     }
     pub(crate) fn live_events(&mut self, events: &[Event]) {
+        self.live_events_with(events, super::jar_metadata::CACHE, super::jar_metadata::gradle::CACHE);
+    }
+    pub(crate) fn live_events_with(
+        &mut self,
+        events: &[Event],
+        maven_cache: &str,
+        gradle_cache: &str,
+    ) {
         let deadline = Instant::now() + spring_text::index::COMMAND_BUDGET;
-        for (path, removed) in event_paths(events) {
-            self.jars.source_changed(path, removed);
+        let paths = event_paths(events);
+        let mut build_file_changed = false;
+        for (path, removed) in &paths {
+            if is_root_build_file(path) {
+                build_file_changed = true;
+            }
+            self.jars.source_changed(path, *removed);
         }
         self.live.files.on_events(events, deadline);
         let mut warmed = BTreeSet::new();
-        for (path, _) in event_paths(events) {
+        for (path, _) in &paths {
             if !GLOBS
                 .iter()
                 .any(|glob| spring_text::index::glob_matches(glob, path))
@@ -152,11 +167,17 @@ impl BootTools {
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(250));
             if budget.is_zero() {
-                return;
+                break;
             }
             if warmed.insert(root) {
                 self.live.files.get(&project, budget);
             }
+        }
+        if build_file_changed {
+            let jar_deadline = deadline
+                .max(Instant::now() + Duration::from_millis(500))
+                .min(Instant::now() + spring_text::index::COMMAND_BUDGET);
+            self.jars.auto_load_at(maven_cache, gradle_cache, jar_deadline);
         }
     }
     pub(super) fn live_snapshot(&mut self, doc: &Document) -> Option<Snapshot> {
@@ -212,6 +233,17 @@ impl BootTools {
             );
         Some(Snapshot { shared, is_config })
     }
+}
+fn is_root_build_file(path: &str) -> bool {
+    let Some(project) = project_of(path) else {
+        return false;
+    };
+    let Ok(root) = project.root() else {
+        return false;
+    };
+    path.strip_prefix(root.as_str())
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|rel| matches!(rel, "pom.xml" | "build.gradle" | "build.gradle.kts"))
 }
 fn event_paths(events: &[Event]) -> Vec<(&str, bool)> {
     let mut paths = Vec::new();

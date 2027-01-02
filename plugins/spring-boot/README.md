@@ -111,12 +111,13 @@ Supported URLs: PostgreSQL, MySQL/MariaDB, ClickHouse HTTP, Oracle thin service,
 
 Use this when your project uses a Spring Boot or Spring Cloud version other than the bundled one, or a starter that ships its own metadata.
 
-1. Allow `fs.read:~/.m2/repository` (Maven) or `fs.read:~/.gradle/caches/modules-2/files-2.1` (Gradle).
-2. Run **Spring Boot: Read Metadata from Dependency JAR…**. The settings page has a button for it too.
-3. Pick a dependency declared in your root `pom.xml` or `build.gradle(.kts)`.
-4. Check the project, build file, coordinates and archive, then confirm.
+1. Allow `fs.read:~/.m2/repository` (Maven) or `fs.read:~/.gradle/caches/modules-2/files-2.1` (Gradle). Optionally allow `build.read` to include transitive dependencies from the IDE's resolved Maven or Gradle graph.
+2. With **Automatically read metadata from dependency JARs** (`springBoot.autoLoadDependencyMetadata`, on by default) enabled, cached Spring dependencies are read automatically when the project opens or its root build file changes.
+3. To pick specific dependencies manually (one or several at once), run **Spring Boot: Read Metadata from Dependency JAR…**. The settings page has a button for it too.
+4. Pick one or more dependencies from your build file, cached starter POMs, or IDE dependency graph.
+5. Check the project, build file, coordinates and archive(s), then confirm.
 
-Completion, checks and hover then use that JAR's keys. The snapshot lasts 10 minutes and only for this session. A notification says how many properties were loaded.
+Completion, checks and hover then use those JARs' keys. Snapshots stay for this session until the build file or a cached parent/BOM/starter POM changes. A notification says how many properties were loaded.
 
 ### Create Spring Boot files
 
@@ -158,6 +159,7 @@ Settings › Plugins › *Spring Boot Tools*. All are on/off switches.
 |---|---|---|---|
 | Warn about values that do not match the key type | `springBoot.checkPropertyValues` | on | Value type check |
 | Check spring-configuration-metadata.json files | `springBoot.checkMetadataFiles` | on | Metadata file checks |
+| Automatically read metadata from dependency JARs | `springBoot.autoLoadDependencyMetadata` | on | Automatic dependency JAR loading when cache access is allowed |
 | Hint when the JDBC driver of spring.datasource.url is missing from the build | `springBoot.checkDriverDependency` | off | JDBC driver hint |
 | Offer native Boot Maven/Gradle run profiles | `springBoot.nativeRunProfiles` | off | Adds Spring Boot entries to native Run |
 
@@ -168,8 +170,9 @@ Optional permissions are off until you allow them in Settings › Plugins › *S
 | Permission | Used for | Without it |
 |---|---|---|
 | `events` | Keeping the project's configuration facts current as files change. | Checks that need the whole project (unknown keys, test constructors…) stay quiet, and a notice says so once. |
-| `fs.read:~/.m2/repository` | Reading a Maven dependency JAR and cached parent/BOM POMs. | The JAR metadata command says which permission to allow. |
-| `fs.read:~/.gradle/caches/modules-2/files-2.1` | Reading a Gradle dependency JAR from the module cache. | A notice asks you to allow it; Gradle dependencies are skipped. |
+| `build.read` | Reading transitive dependencies from the IDE's resolved Maven or Gradle graph. | Only dependencies from root build files, cached starter POMs and Boot/Cloud BOMs are offered. |
+| `fs.read:~/.m2/repository` | Reading Maven dependency JARs and cached parent/BOM/starter POMs. | Automatic loading stays off; the JAR metadata command says which permission to allow. |
+| `fs.read:~/.gradle/caches/modules-2/files-2.1` | Reading Gradle dependency JARs from the module cache. | Automatic loading stays off; manual Gradle reads show a notice asking you to allow it. |
 | `editor.read` | **Find Property in File…**, **Find Property in Project…** and **Configure Database from Current Source…** read the open editor's text and caret. | Those commands say which permission to allow. |
 | `database.sources` | **Configure Database from Current Source…** creates a Database source. | That command says which permission to allow. |
 | `process:mvn` | Running `mvn` from **Run with Profiles/Arguments…** and native Run. | Maven runs are refused. |
@@ -290,13 +293,15 @@ Key hover labels the catalog that supplied the declaration: project-local curren
 
 Exact paths are derived from supported root `pom.xml` or `build.gradle(.kts)` declarations. The confirmation shows the project, build file (named Maven or Gradle), GAV/scope, version-catalog paths/hashes and selected archive.
 
-**Gradle:** literal `group:artifact[:version]` coordinates (explicit, or managed by the Boot plugin or a platform BOM) from the read-only module cache (`~/.gradle/caches/modules-2/files-2.1/<group>/<artifact>/<version>/<sha1>/`). Ranges, dynamic versions, classifiers and interpolation are refused. When the grant is denied, a notice asks you to allow it.
+**Gradle:** literal `group:artifact[:version]` coordinates (explicit, or managed by the Boot plugin or a platform BOM) from the read-only module cache (`~/.gradle/caches/modules-2/files-2.1/<group>/<artifact>/<version>/<sha1>/`), plus resolved transitive dependencies when `build.read` is allowed. Ranges, dynamic versions, classifiers and interpolation are refused. When the grant is denied, automatic loading stays quiet and the manual command shows a notice asking you to allow it.
 
-**Maven:** versions may be literal, exact `${property}` aliases from root POM properties, exact root `dependencyManagement` versions, or managed by the root `spring-boot-starter-parent` or an imported `spring-boot-dependencies` BOM (version literal or a same-POM `${property}`), read from cached BOM POMs under `~/.m2/repository`. Ranges, SNAPSHOT versions and unresolved placeholders are refused. Parent chains deeper than 4 and reading more than 32 imported BOMs are refused. In-project parent POMs are not followed.
+**Maven:** versions may be literal, exact `${property}` aliases from root POM properties, exact root `dependencyManagement` versions, managed by the root `spring-boot-starter-parent` or an imported `spring-boot-dependencies` BOM (version literal or a same-POM `${property}`), declared by cached starter POMs (and up to two cached parent hops, bounded to 32 starter POMs / 1 MiB), or resolved by the IDE when `build.read` is allowed, read under `~/.m2/repository`. Ranges, SNAPSHOT versions and unresolved placeholders are refused. Parent chains deeper than 4 and reading more than 32 imported BOMs are refused. In-project parent POMs are not followed. Custom Maven `<localRepository>` directories outside `~/.m2/repository` (such as via `~/.m2/settings.xml`) are not read: OpenIDEA's manifest `fs.read` capabilities statically bound which external directories a plugin may access, and reading `~/.m2/settings.xml` would expose repository credentials without granting access to the custom repository path.
 
-Only top-level `META-INF/spring-configuration-metadata.json` and `META-INF/additional-spring-configuration-metadata.json` are read. Identical normalized records are deduplicated; conflicting cross-document records are refused. Project-local metadata wins over selected JAR metadata. Selecting a version-qualified Boot/Cloud artifact removes the bundled fallback for that source scope, and absence findings (unknown keys from an incomplete catalog) are withheld. Multiple snapshots coexist with hashes and version provenance. If a read fails, the previous snapshot stays available until its source changes.
+Only top-level `META-INF/spring-configuration-metadata.json` and `META-INF/additional-spring-configuration-metadata.json` are read. Within a single document, duplicate canonical property or hint names are refused. Across the main and additional documents, overlapping properties merge following Spring Boot's merge rules (main document as base: non-empty `type` kept from main, non-empty `description`/`defaultValue` and `deprecation` level/replacement merged from additional), and overlapping hints merge cleanly. Project-local metadata wins over selected JAR metadata. Loading a version-qualified Boot/Cloud artifact (or completing an automatic load that includes one) removes the bundled fallback for that source scope, and absence findings (unknown keys from an incomplete catalog) are withheld. Multiple snapshots coexist with hashes and version provenance. If a manual read fails, the previous snapshot stays available until its source changes.
 
-Session-only: at most 16 selected artifacts per project across eight project roots, kept until a source POM or build file changes, 32,768-property aggregate bound. Saving or opening an unchanged POM keeps them.
+Automatic loading (`springBoot.autoLoadDependencyMetadata`) runs on activation and when a root build file changes, only for projects that reference Spring, silently skipping when cache access is denied or uncached. Each pass is bounded to the command time budget, 64 existing JARs read, 32 MiB total archive bytes read, 16 snapshots per project and 32,768 properties, prioritising declared dependencies, starter autoconfigure companions and core Boot/Cloud JARs first.
+
+Session-only: at most 16 artifacts per project across eight project roots, kept until a source POM or build file changes, 32,768-property aggregate bound. Saving or opening an unchanged POM keeps them.
 
 POM parsing is namespace-aware and bounded: 256 KiB per POM, 4,096 XML elements, nesting 32, 128 direct dependencies, 64 catalog POMs / 2 MiB / 512 offered candidates.
 
@@ -339,7 +344,7 @@ Request limits: 128 KiB of current text, 512 configuration keys, 500 diagnostics
 
 Cached source metadata and live facts are filtered against the current open-project roots (including nested projects opened later). Only facts owned by the requesting document's longest matching root are admitted. The same gate filters completion catalogs, type/package facts, imported configuration recognition, profile/resource suggestions, navigation candidates and the metadata file chosen by quick fixes. An ownership-incomplete cached pass cannot establish absence.
 
-Capabilities: required `project.read`; optional `events`, `fs.read:~/.m2/repository`, `fs.read:~/.gradle/caches/modules-2/files-2.1`, `editor.read`, `database.sources`, `process:mvn`, `process:gradle`.
+Capabilities: required `project.read`; optional `events`, `build.read`, `fs.read:~/.m2/repository`, `fs.read:~/.gradle/caches/modules-2/files-2.1`, `editor.read`, `database.sources`, `process:mvn`, `process:gradle`.
 
 Settings are split over two native pages: **Java Source Checks** (Tests, Application Events, Configuration Classes) and **Configuration and Metadata** (Configuration Files, Static Metadata, Static Build Facts, Project Build Execution). Keys keep their ids, types and defaults, including the driver-dependency opt-in default; existing overrides continue to apply. The configuration page links the JAR metadata command; viewing Settings starts no JAR read, scan, process or network operation. These are inspection switches and static-source import controls: environment, Actuator values, effective profiles and metadata defaults are not editable runtime settings.
 
