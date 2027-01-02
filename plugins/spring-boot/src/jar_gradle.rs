@@ -4,7 +4,7 @@ use super::{Dependency, Error, invalid, literal, versions};
 use openidea_plugin::{FileKind, host};
 use std::collections::BTreeSet;
 
-pub(super) const CACHE: &str = "~/.gradle/caches/modules-2/files-2.1";
+pub(crate) const CACHE: &str = "~/.gradle/caches/modules-2/files-2.1";
 const MAX_HASH_DIRS: usize = 16;
 const MAX_BOM: u64 = 1024 * 1024;
 

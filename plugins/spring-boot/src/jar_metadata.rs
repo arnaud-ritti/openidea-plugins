@@ -1,17 +1,32 @@
 //! Explicit literal root-POM Maven-cache metadata snapshots, never classpath discovery.
-use openidea_plugin::{Error, FileKind, Invocation, PickItem, host};
+use openidea_plugin::{DependencyStatus, Error, FileKind, Invocation, PickItem, host};
 use sha2::{Digest, Sha256};
 use spring_text::{
     config::canonical,
-    metadata::{Catalog, Meta},
+    metadata::{Catalog, Meta, Prop},
     xml,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Instant,
+};
 #[path = "jar_versions.rs"]
 mod versions;
 #[path = "jar_gradle.rs"]
-mod gradle;
-const CACHE: &str = "~/.m2/repository";
+pub(crate) mod gradle;
+pub(crate) const CACHE: &str = "~/.m2/repository";
+const MAIN_META: &str = "META-INF/spring-configuration-metadata.json";
+const EXTRA_META: &str = "META-INF/additional-spring-configuration-metadata.json";
+const MAX_SNAPSHOTS_PER_PROJECT: usize = 16;
+const MAX_TOTAL_PROPS: usize = 32768;
+const MAX_STARTER_POMS: usize = 32;
+const MAX_STARTER_PARENT_DEPTH: usize = 2;
+const MAX_STARTER_BYTES: usize = 1024 * 1024;
+const MAX_AUTO_READ_JARS: usize = 64;
+const MAX_AUTO_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+type VersionSources = Vec<(String, String)>;
+type ResolvedCandidates = (Vec<Dependency>, VersionSources);
+type VersionScope = (String, String, VersionSources);
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Dependency {
     group: String,
@@ -62,7 +77,7 @@ fn pom_namespace<R>(
         _ => Err(invalid("Unbound or foreign POM element namespace.")),
     }
 }
-fn dependencies(text: &str) -> Result<Vec<Dependency>, Error> {
+fn validate_pom_xml(text: &str) -> Result<(), Error> {
     if text.len() > 256 * 1024 {
         return Err(invalid(
             "Use a bounded literal root POM of at most 256 KiB.",
@@ -151,6 +166,12 @@ fn dependencies(text: &str) -> Result<Vec<Dependency>, Error> {
     if elements.len() > 4096 {
         return Err(invalid("POM element limit exceeded."));
     }
+    Ok(())
+}
+
+fn dependencies(text: &str) -> Result<Vec<Dependency>, Error> {
+    validate_pom_xml(text)?;
+    let elements = xml::elements(text);
     let properties = versions::properties(text)?;
     let managed = versions::managed(text)?;
     let mut result = vec![];
@@ -245,6 +266,476 @@ fn dependencies(text: &str) -> Result<Vec<Dependency>, Error> {
     }
     Ok(result)
 }
+fn pom_tag_value<'a>(text: &'a str, elements: &[xml::Element], parent: usize, name: &str) -> Option<&'a str> {
+    let found = elements
+        .iter()
+        .filter(|e| e.parent == Some(parent) && e.local() == name)
+        .collect::<Vec<_>>();
+    let [e] = found.as_slice() else {
+        return None;
+    };
+    let close = text.get(e.tag_end..e.end)?.rfind("</")? + e.tag_end;
+    let value = text.get(e.tag_end..close)?.trim();
+    (!value.contains(['<', '&'])).then_some(value)
+}
+
+fn read_cached_pom(
+    path: &str,
+    total_bytes: &mut usize,
+    max_total: usize,
+) -> Result<Option<(String, String)>, Error> {
+    let Some(stat) = versions::present(host::fs::stat(path))? else {
+        return Ok(None);
+    };
+    if stat.kind != FileKind::File || stat.size > 256 * 1024 {
+        return Err(invalid(
+            "Cached parent POM is not a regular file under 256 KiB.",
+        ));
+    }
+    let next_total = total_bytes.saturating_add(stat.size as usize);
+    if next_total > max_total {
+        return Ok(None);
+    }
+    let raw = host::fs::read_bytes(path)?;
+    *total_bytes += raw.len();
+    if *total_bytes > max_total {
+        return Err(invalid("Cached starter POM catalog exceeds 1 MiB."));
+    }
+    if host::fs::stat(path)? != stat || raw.len() as u64 != stat.size {
+        return Err(invalid("Cached parent/BOM changed during reading."));
+    }
+    let text = std::str::from_utf8(&raw).map_err(|_| invalid("Cached POM is not UTF8."))?;
+    validate_pom_xml(text)?;
+    Ok(Some((text.to_owned(), format!("{:x}", Sha256::digest(raw)))))
+}
+
+fn pom_parent_ref(text: &str) -> Option<Dependency> {
+    let elements = xml::elements(text);
+    let props = versions::properties(text).unwrap_or_default();
+    let parent = elements
+        .iter()
+        .position(|e| e.local() == "parent" && e.parent == Some(0))?;
+    let group = pom_tag_value(text, &elements, parent, "groupId")?;
+    let artifact = pom_tag_value(text, &elements, parent, "artifactId")?;
+    let raw_version = pom_tag_value(text, &elements, parent, "version")?;
+    let version = versions::resolve(raw_version, &props)?;
+    if !literal(group)
+        || !literal(artifact)
+        || !literal(&version)
+        || group.split('.').any(str::is_empty)
+        || version.to_ascii_uppercase().ends_with("SNAPSHOT")
+    {
+        return None;
+    }
+    Some(Dependency {
+        group: group.into(),
+        artifact: artifact.into(),
+        version,
+        scope: "parent".into(),
+    })
+}
+
+fn starter_dependencies(
+    direct: &[Dependency],
+    root_managed: &[Dependency],
+    catalogs: &[Dependency],
+    cache: &str,
+) -> Result<ResolvedCandidates, Error> {
+    let mut out = Vec::new();
+    let mut sources = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut visited_poms = BTreeSet::new();
+    let mut total_bytes = 0usize;
+    let mut read_poms = 0usize;
+    for dep in direct {
+        if read_poms >= MAX_STARTER_POMS || total_bytes >= MAX_STARTER_BYTES {
+            break;
+        }
+        if !literal(&dep.group)
+            || !literal(&dep.artifact)
+            || !literal(&dep.version)
+            || dep.version.to_ascii_uppercase().ends_with("SNAPSHOT")
+        {
+            continue;
+        }
+        let pom_path = dep.path(cache).trim_end_matches(".jar").to_owned() + ".pom";
+        if !visited_poms.insert(pom_path.clone()) {
+            continue;
+        }
+        let Some((text, digest)) = read_cached_pom(&pom_path, &mut total_bytes, MAX_STARTER_BYTES)?
+        else {
+            continue;
+        };
+        read_poms += 1;
+        sources.push((pom_path, digest));
+        let starter_props = versions::properties(&text).unwrap_or_default();
+        let own_managed = versions::managed(&text).unwrap_or_default();
+        let mut parent_managed: Vec<Dependency> = Vec::new();
+        let mut parent_props: BTreeMap<String, String> = BTreeMap::new();
+        let mut next_parent = pom_parent_ref(&text);
+        for _ in 0..MAX_STARTER_PARENT_DEPTH {
+            let Some(parent_dep) = next_parent.take() else {
+                break;
+            };
+            if !visited_poms.insert(parent_dep.gav()) {
+                break;
+            }
+            let parent_path = parent_dep.path(cache).trim_end_matches(".jar").to_owned() + ".pom";
+            let Some((parent_text, parent_digest)) =
+                read_cached_pom(&parent_path, &mut total_bytes, MAX_STARTER_BYTES)?
+            else {
+                break;
+            };
+            sources.push((parent_path, parent_digest));
+            for (k, v) in versions::properties(&parent_text).unwrap_or_default() {
+                parent_props.entry(k).or_insert(v);
+            }
+            parent_managed.extend(versions::managed(&parent_text).unwrap_or_default());
+            next_parent = pom_parent_ref(&parent_text);
+        }
+        let elements = xml::elements(&text);
+        for (i, e) in elements
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.local() == "dependency")
+        {
+            let Some(parent) = e.parent else {
+                continue;
+            };
+            if elements[parent].local() != "dependencies" || elements[parent].parent != Some(0) {
+                continue;
+            }
+            if pom_tag_value(&text, &elements, i, "type").is_some_and(|v| v != "jar")
+                || pom_tag_value(&text, &elements, i, "classifier").is_some()
+                || pom_tag_value(&text, &elements, i, "optional") == Some("true")
+            {
+                continue;
+            }
+            let scope = pom_tag_value(&text, &elements, i, "scope").unwrap_or("compile");
+            if !matches!(scope, "compile" | "runtime") {
+                continue;
+            }
+            let (Some(group), Some(artifact)) = (
+                pom_tag_value(&text, &elements, i, "groupId"),
+                pom_tag_value(&text, &elements, i, "artifactId"),
+            ) else {
+                continue;
+            };
+            if !literal(group)
+                || !literal(artifact)
+                || group.split('.').any(str::is_empty)
+            {
+                continue;
+            }
+            let version = match pom_tag_value(&text, &elements, i, "version") {
+                Some(raw) => versions::resolve(raw, &starter_props)
+                    .or_else(|| versions::resolve(raw, &parent_props)),
+                None => own_managed
+                    .iter()
+                    .find(|d| d.group == group && d.artifact == artifact)
+                    .or_else(|| {
+                        parent_managed
+                            .iter()
+                            .find(|d| d.group == group && d.artifact == artifact)
+                    })
+                    .or_else(|| {
+                        root_managed
+                            .iter()
+                            .find(|d| d.group == group && d.artifact == artifact)
+                    })
+                    .or_else(|| {
+                        catalogs
+                            .iter()
+                            .find(|d| d.group == group && d.artifact == artifact)
+                    })
+                    .map(|d| d.version.clone()),
+            };
+            let Some(version) = version else {
+                continue;
+            };
+            if !literal(&version) || version.to_ascii_uppercase().ends_with("SNAPSHOT") {
+                continue;
+            }
+            if seen.insert((group.to_owned(), artifact.to_owned())) {
+                out.push(Dependency {
+                    group: group.into(),
+                    artifact: artifact.into(),
+                    version,
+                    scope: scope.into(),
+                });
+            }
+        }
+    }
+    Ok((out, sources))
+}
+
+fn ide_dependencies(project: &openidea_plugin::Project) -> Vec<Dependency> {
+    let Ok(graph) = project.build_dependencies(None) else {
+        return Vec::new();
+    };
+    let mut modules = BTreeSet::new();
+    let mut gradle_node = vec![false; graph.len()];
+    for (index, node) in graph.iter().enumerate() {
+        if node.parent.is_none() {
+            modules.insert((node.group.clone(), node.artifact.clone()));
+            gradle_node[index] = node.group.is_empty();
+        } else if let Some(parent) = node.parent.map(|p| p as usize)
+            && parent < index
+        {
+            gradle_node[index] = gradle_node[parent];
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (index, node) in graph.iter().enumerate() {
+        if node.parent.is_none() {
+            continue;
+        }
+        if !matches!(
+            node.status,
+            DependencyStatus::Resolved | DependencyStatus::VersionManaged
+        ) {
+            continue;
+        }
+        if modules.contains(&(node.group.clone(), node.artifact.clone())) {
+            continue;
+        }
+        let is_gradle = gradle_node[index];
+        let scope = if is_gradle {
+            if node.scope.to_ascii_lowercase().contains("test") {
+                continue;
+            }
+            if node.scope.to_ascii_lowercase().contains("runtime") {
+                "runtime"
+            } else {
+                "compile"
+            }
+        } else {
+            match node.scope.as_str() {
+                "" | "compile" => "compile",
+                "runtime" => "runtime",
+                "provided" => "provided",
+                _ => continue,
+            }
+        };
+        if !literal(&node.group)
+            || !literal(&node.artifact)
+            || !literal(&node.version)
+            || node.group.split('.').any(str::is_empty)
+            || node.version.to_ascii_uppercase().ends_with("SNAPSHOT")
+        {
+            continue;
+        }
+        if seen.insert((node.group.clone(), node.artifact.clone())) {
+            out.push(Dependency {
+                group: node.group.clone(),
+                artifact: node.artifact.clone(),
+                version: node.version.clone(),
+                scope: scope.into(),
+            });
+            if out.len() >= 512 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn is_spring_project(source: &str, ide_deps: &[Dependency]) -> bool {
+    source.to_ascii_lowercase().contains("spring")
+        || ide_deps.iter().any(|d| {
+            d.group.to_ascii_lowercase().contains("spring")
+                || d.artifact.to_ascii_lowercase().contains("spring")
+        })
+}
+
+fn auto_load_priority(dep: &Dependency, source: &str) -> u8 {
+    if source.contains(&dep.artifact) {
+        return 0;
+    }
+    if dep.artifact.contains("autoconfigure")
+        && !matches!(
+            dep.group.as_str(),
+            "org.springframework.boot" | "org.springframework.cloud"
+        )
+    {
+        return 1;
+    }
+    if matches!(
+        dep.artifact.as_str(),
+        "spring-boot" | "spring-boot-autoconfigure" | "spring-boot-actuator-autoconfigure"
+    ) {
+        return 2;
+    }
+    if matches!(
+        dep.group.as_str(),
+        "org.springframework.boot" | "org.springframework.cloud"
+    ) || dep.group.contains("spring")
+        || dep.artifact.contains("spring")
+    {
+        return 3;
+    }
+    4
+}
+
+fn resolve_candidates_with_ide(
+    source: &str,
+    gradle_build: bool,
+    cache: &str,
+    ide_deps: Vec<Dependency>,
+) -> Result<ResolvedCandidates, Error> {
+    if gradle_build {
+        match host::fs::read_dir(cache) {
+            Err(Error::Denied(_)) => return Err(Error::Denied("fs.read".into())),
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+        let (mut gradle_deps, sources) = gradle::resolve(source, cache)?;
+        for d in gradle_deps.iter_mut().filter(|d| d.version.is_empty()) {
+            if let Some(found) = ide_deps
+                .iter()
+                .find(|i| i.group == d.group && i.artifact == d.artifact)
+            {
+                d.version = found.version.clone();
+            }
+        }
+        let mut merged = Vec::new();
+        let mut seen = BTreeSet::new();
+        for d in gradle_deps.into_iter().chain(ide_deps) {
+            if d.version.is_empty() || d.version.to_ascii_uppercase().ends_with("SNAPSHOT") {
+                continue;
+            }
+            if seen.insert((d.group.clone(), d.artifact.clone())) {
+                merged.push(d);
+            }
+        }
+        if merged.len() > 512 {
+            return Err(invalid(
+                "Declared metadata dependency catalog exceeds 512 candidates.",
+            ));
+        }
+        return Ok((merged, sources));
+    }
+    let mut direct = dependencies(source)?;
+    let root_managed = versions::managed(source)?;
+    let (catalogs, mut sources) = versions::cache_catalog(source, cache).map_err(|error| {
+        ui_kit::denied::map(
+            error,
+            "Reading Maven JAR metadata",
+            "fs.read:~/.m2/repository",
+            "Spring Boot Tools",
+        )
+    })?;
+    for d in direct.iter_mut().filter(|d| d.version.is_empty()) {
+        if let Some(c) = catalogs
+            .iter()
+            .find(|c| c.group == d.group && c.artifact == d.artifact)
+        {
+            d.version = c.version.clone();
+        }
+    }
+    let resolved_direct: Vec<Dependency> = direct
+        .iter()
+        .filter(|d| !d.version.is_empty() && !d.version.to_ascii_uppercase().ends_with("SNAPSHOT"))
+        .cloned()
+        .collect();
+    let (companions, starter_sources) =
+        starter_dependencies(&resolved_direct, &root_managed, &catalogs, cache).map_err(|error| {
+            ui_kit::denied::map(
+                error,
+                "Reading Maven JAR metadata",
+                "fs.read:~/.m2/repository",
+                "Spring Boot Tools",
+            )
+        })?;
+    sources.extend(starter_sources);
+    for d in direct.iter_mut().filter(|d| d.version.is_empty()) {
+        if let Some(found) = ide_deps
+            .iter()
+            .find(|i| i.group == d.group && i.artifact == d.artifact)
+        {
+            d.version = found.version.clone();
+        }
+    }
+    let mut merged = Vec::new();
+    let mut seen = BTreeSet::new();
+    for d in direct
+        .into_iter()
+        .chain(companions)
+        .chain(ide_deps)
+        .chain(catalogs)
+    {
+        if d.version.is_empty() || d.version.to_ascii_uppercase().ends_with("SNAPSHOT") {
+            continue;
+        }
+        if seen.insert((d.group.clone(), d.artifact.clone())) {
+            merged.push(d);
+        }
+    }
+    if merged.len() > 512 {
+        return Err(invalid(
+            "Declared metadata dependency catalog exceeds 512 candidates.",
+        ));
+    }
+    Ok((merged, sources))
+}
+
+fn resolve_candidates(
+    project: &openidea_plugin::Project,
+    source: &str,
+    gradle_build: bool,
+    cache: &str,
+) -> Result<ResolvedCandidates, Error> {
+    let ide_deps = ide_dependencies(project);
+    resolve_candidates_with_ide(source, gradle_build, cache, ide_deps)
+}
+
+fn prop_conflicts(existing: &[Snapshot], incoming: &Meta) -> bool {
+    let incoming_props: BTreeMap<String, &Prop> = incoming
+        .props
+        .iter()
+        .map(|prop| (canonical(&prop.name), prop))
+        .collect();
+    let incoming_hints: BTreeMap<String, &Vec<String>> = incoming
+        .hints
+        .iter()
+        .map(|(name, values)| (canonical(name), values))
+        .collect();
+    existing.iter().any(|snapshot| {
+        snapshot
+            .meta
+            .props
+            .iter()
+            .any(|old| incoming_props.get(&canonical(&old.name)).is_some_and(|new| **new != *old))
+            || snapshot.meta.hints.iter().any(|(old, values)| {
+                incoming_hints
+                    .get(&canonical(old))
+                    .is_some_and(|new| *new != values)
+            })
+    })
+}
+
+fn read_root_build_file(
+    project: &openidea_plugin::Project,
+    root: &str,
+) -> Result<(String, String, bool), Error> {
+    let pom_path = format!("{root}/pom.xml");
+    match project.read_file(&pom_path) {
+        Ok(source) => Ok((pom_path, source, false)),
+        Err(error) => {
+            let found = ["build.gradle.kts", "build.gradle"].iter().find_map(|name| {
+                let path = format!("{root}/{name}");
+                project.read_file(&path).ok().map(|text| (path, text))
+            });
+            let Some((path, text)) = found else {
+                return Err(error);
+            };
+            Ok((path, text, true))
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Snapshot {
     pom: String,
     pom_digest: String,
@@ -258,7 +749,8 @@ struct Snapshot {
 #[derive(Default)]
 pub struct State {
     snapshots: BTreeMap<String, Vec<Snapshot>>,
-    version_scopes: BTreeMap<String, (String, String, Vec<(String, String)>)>,
+    version_scopes: BTreeMap<String, VersionScope>,
+    auto_checked: BTreeMap<String, String>,
 }
 impl State {
     /// Drops what was read from `path` unless it still has the digest read
@@ -271,6 +763,22 @@ impl State {
                     .iter()
                     .any(|(catalog, known)| catalog == path && !same(known))
         });
+        let affected_roots: BTreeSet<String> = self
+            .snapshots
+            .iter()
+            .filter(|(_, snapshots)| {
+                snapshots.iter().any(|s| {
+                    (s.pom == path && !same(&s.pom_digest))
+                        || s.version_sources
+                            .iter()
+                            .any(|(source, known)| source == path && !same(known))
+                })
+            })
+            .map(|(root, _)| root.clone())
+            .collect();
+        for root in &affected_roots {
+            self.auto_checked.remove(root);
+        }
         self.snapshots.retain(|_, snapshots| {
             !snapshots.iter().any(|s| {
                 (s.pom == path && !same(&s.pom_digest))
@@ -287,6 +795,11 @@ impl State {
             .version_scopes
             .values()
             .any(|(pom, _, catalogs)| pom == path || catalogs.iter().any(|(c, _)| c == path))
+            || self.auto_checked.keys().any(|root| {
+                path.strip_prefix(root.as_str())
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .is_some_and(|rel| matches!(rel, "pom.xml" | "build.gradle" | "build.gradle.kts"))
+            })
     }
     pub fn source_changed(&mut self, path: &str, removed: bool) {
         if !self.watches(path) {
@@ -302,6 +815,20 @@ impl State {
             })
             .flatten();
         self.invalidate(path, digest.as_deref());
+        if let Some(root) = host::project_of(path).and_then(|p| p.root().ok()) {
+            let is_root_build = path
+                .strip_prefix(root.as_str())
+                .and_then(|rest| rest.strip_prefix('/'))
+                .is_some_and(|rel| matches!(rel, "pom.xml" | "build.gradle" | "build.gradle.kts"));
+            if is_root_build
+                && self
+                    .auto_checked
+                    .get(&root)
+                    .is_some_and(|known| digest.as_deref() != Some(known.as_str()))
+            {
+                self.auto_checked.remove(&root);
+            }
+        }
     }
     pub fn catalog(&self, path: &str) -> Catalog {
         let mut c = Catalog::default();
@@ -355,28 +882,21 @@ impl State {
         }
         result
     }
+    fn record_auto_checked(&mut self, root: String, digest: String) {
+        if !self.auto_checked.contains_key(&root) && self.auto_checked.len() >= 8 {
+            self.auto_checked.clear();
+        }
+        self.auto_checked.insert(root, digest);
+    }
     fn import_at(&mut self, ctx: &Invocation, cache: &str) -> Result<Option<String>, Error> {
         let project = ctx
             .project()
             .ok_or("Open the Maven or Gradle project first.")?;
         let root = project.root()?;
-        let pom_path = format!("{root}/pom.xml");
         if root.len() > 4096 || root.chars().any(char::is_control) {
             return Err(invalid("Unreviewable project identity."));
         }
-        let (pom, source, gradle_build) = match project.read_file(&pom_path) {
-            Ok(source) => (pom_path, source, false),
-            Err(error) => {
-                let found = ["build.gradle.kts", "build.gradle"].iter().find_map(|name| {
-                    let path = format!("{root}/{name}");
-                    project.read_file(&path).ok().map(|text| (path, text))
-                });
-                let Some((path, text)) = found else {
-                    return Err(error);
-                };
-                (path, text, true)
-            }
-        };
+        let (pom, source, gradle_build) = read_root_build_file(&project, &root)?;
         let cache = if gradle_build && cache == CACHE {
             gradle::CACHE
         } else {
@@ -397,45 +917,11 @@ impl State {
         {
             self.version_scopes.remove(&root);
         }
-        let (dependencies, catalog_sources) = if gradle_build {
-            match host::fs::read_dir(cache) {
-                Err(Error::Denied(_)) => return gradle_denied(),
-                Err(e) => return Err(e),
-                Ok(_) => {}
-            }
-            match gradle::resolve(&source, cache) {
-                Err(Error::Denied(_)) => return gradle_denied(),
+        let (dependencies, catalog_sources) =
+            match resolve_candidates(&project, &source, gradle_build, cache) {
+                Err(Error::Denied(_)) if gradle_build => return gradle_denied(),
                 other => other?,
-            }
-        } else {
-            let mut dependencies = dependencies(&source)?;
-            let (catalogs, catalog_sources) = versions::cache_catalog(&source, cache)?;
-            for d in dependencies.iter_mut().filter(|d| d.version.is_empty()) {
-                if let Some(c) = catalogs
-                    .iter()
-                    .find(|c| c.group == d.group && c.artifact == d.artifact)
-                {
-                    d.version = c.version.clone();
-                }
-            }
-            for catalog in catalogs {
-                if !dependencies
-                    .iter()
-                    .any(|d| d.group == catalog.group && d.artifact == catalog.artifact)
-                {
-                    dependencies.push(catalog);
-                }
-            }
-            dependencies.retain(|d| {
-                !d.version.is_empty() && !d.version.to_ascii_uppercase().ends_with("SNAPSHOT")
-            });
-            (dependencies, catalog_sources)
-        };
-        if dependencies.len() > 512 {
-            return Err(invalid(
-                "Declared metadata dependency catalog exceeds 512 candidates.",
-            ));
-        }
+            };
         if dependencies.is_empty() {
             return Err(invalid(
                 "Found no dependency with a known version in the root build file (snapshot versions are skipped). Build the project once so its Spring Boot parent or BOM is in the local Maven or Gradle cache, then try again.",
@@ -446,41 +932,86 @@ impl State {
             .enumerate()
             .map(|(i, d)| PickItem::new(&i.to_string(), &format!("{} ({})", d.gav(), d.scope)))
             .collect();
-        let Some(key) = host::pick("Read metadata from one declared dependency", &choices)?
+        let Some(keys) = host::pick_many("Read metadata from declared dependencies", &choices)?
         else {
             return Ok(None);
         };
-        let selected = key
-            .parse::<usize>()
-            .ok()
-            .and_then(|i| dependencies.get(i))
-            .ok_or("Unknown dependency selection.")?
-            .clone();
-        let jar = if gradle_build {
-            match gradle::file(cache, &selected, ".jar") {
-                Err(Error::Denied(_)) => return gradle_denied(),
-                Err(e) => return Err(e),
-                Ok(found) => found.ok_or("Selected JAR is not in the Gradle module cache.")?,
+        let mut picked_indices = Vec::new();
+        let mut seen_indices = BTreeSet::new();
+        for key in keys {
+            let index = key
+                .parse::<usize>()
+                .ok()
+                .filter(|i| *i < dependencies.len())
+                .ok_or("Unknown dependency selection.")?;
+            if seen_indices.insert(index) {
+                picked_indices.push(index);
             }
-        } else {
-            selected.path(cache)
-        };
-        let grant_probe = host::fs::stat(&jar).map_err(|error| if gradle_build {
-            ui_kit::denied::map(error, "Reading Gradle JAR metadata", "fs.read:~/.gradle/caches/modules-2/files-2.1", "Spring Boot Tools")
-        } else {
-            ui_kit::denied::map(error, "Reading Maven JAR metadata", "fs.read:~/.m2/repository", "Spring Boot Tools")
-        })?;
-        if grant_probe.kind != FileKind::File
-            || grant_probe.size > super::jar_archive::MAX_ARCHIVE as u64
-        {
-            return Err(invalid("Selected JAR must be a file of at most 8 MiB."));
         }
-        let review = format!(
-            "Dependency: {} ({} scope), declared in {pom}\nJAR: {jar}\n\nReads only the Spring configuration metadata inside the JAR; nothing runs. Metadata read from other JARs is kept.",
-            selected.gav(),
-            selected.scope,
-        );
-        if !ui_kit::prompts::confirm_exact(&format!("Read Spring metadata from {}?", selected.gav()), &review)? {
+        if picked_indices.is_empty() {
+            return Ok(None);
+        }
+        if picked_indices.len() > MAX_SNAPSHOTS_PER_PROJECT {
+            return Err(invalid(
+                "Select at most 16 dependencies at a time.",
+            ));
+        }
+        let mut targets: Vec<(Dependency, String)> = Vec::with_capacity(picked_indices.len());
+        for index in picked_indices {
+            let selected = dependencies[index].clone();
+            let jar = if gradle_build {
+                match gradle::file(cache, &selected, ".jar") {
+                    Err(Error::Denied(_)) => return gradle_denied(),
+                    Err(e) => return Err(e),
+                    Ok(found) => found.ok_or("Selected JAR is not in the Gradle module cache.")?,
+                }
+            } else {
+                selected.path(cache)
+            };
+            let grant_probe = host::fs::stat(&jar).map_err(|error| if gradle_build {
+                ui_kit::denied::map(error, "Reading Gradle JAR metadata", "fs.read:~/.gradle/caches/modules-2/files-2.1", "Spring Boot Tools")
+            } else {
+                ui_kit::denied::map(error, "Reading Maven JAR metadata", "fs.read:~/.m2/repository", "Spring Boot Tools")
+            })?;
+            if grant_probe.kind != FileKind::File
+                || grant_probe.size > super::jar_archive::MAX_ARCHIVE as u64
+            {
+                return Err(invalid("Selected JAR must be a file of at most 8 MiB."));
+            }
+            targets.push((selected, jar));
+        }
+        let single = targets.len() == 1;
+        let (confirm_title, review) = if single {
+            let (selected, jar) = &targets[0];
+            (
+                format!("Read Spring metadata from {}?", selected.gav()),
+                format!(
+                    "Dependency: {} ({} scope), declared in {pom}\nJAR: {jar}\n\nReads only the Spring configuration metadata inside the JAR; nothing runs. Metadata read from other JARs is kept.",
+                    selected.gav(),
+                    selected.scope,
+                ),
+            )
+        } else {
+            let mut lines = format!(
+                "Declared in {pom} ({} dependencies):\n",
+                targets.len()
+            );
+            for (selected, jar) in &targets {
+                lines.push_str(&format!(
+                    "- {} ({} scope): {jar}\n",
+                    selected.gav(),
+                    selected.scope,
+                ));
+            }
+            lines.push_str(
+                "\nReads only the Spring configuration metadata inside each JAR; nothing runs. Metadata read from other JARs is kept.",
+            );
+            (
+                format!("Read Spring metadata from {} dependencies?", targets.len()),
+                lines,
+            )
+        };
+        if !ui_kit::prompts::confirm_exact(&confirm_title, &review)? {
             return Ok(None);
         }
         let ensure = || -> Result<(), Error> {
@@ -504,20 +1035,41 @@ impl State {
             Ok(())
         };
         ensure()?;
-        let before = host::fs::stat(&jar)?;
-        if before.kind != FileKind::File || before.size > super::jar_archive::MAX_ARCHIVE as u64 {
-            return Err(invalid("Selected JAR must be a file of at most 8 MiB."));
+        let mut parsed = Vec::new();
+        for (selected, jar) in targets {
+            let before = host::fs::stat(&jar)?;
+            if before.kind != FileKind::File || before.size > super::jar_archive::MAX_ARCHIVE as u64 {
+                return Err(invalid("Selected JAR must be a file of at most 8 MiB."));
+            }
+            let bytes = host::fs::read_bytes(&jar)?;
+            let after = host::fs::stat(&jar)?;
+            if before != after || bytes.len() as u64 != before.size {
+                return Err(invalid("The selected JAR changed during reading."));
+            }
+            let Some(entries) = (if single {
+                super::jar_archive::metadata(&bytes).map(Some)
+            } else {
+                super::jar_archive::metadata_optional(&bytes)
+            })?
+            else {
+                continue;
+            };
+            let meta = parse_entries(&entries)?;
+            let entries = entries.into_iter().map(|(name, _)| name).collect();
+            parsed.push((
+                selected,
+                jar,
+                format!("{:x}", Sha256::digest(&bytes)),
+                meta,
+                entries,
+            ));
         }
-        let bytes = host::fs::read_bytes(&jar)?;
-        let after = host::fs::stat(&jar)?;
-        if before != after || bytes.len() as u64 != before.size {
-            return Err(invalid("The selected JAR changed during reading."));
+        if parsed.is_empty() {
+            return Err(invalid(
+                "None of the selected JARs contain Spring configuration metadata.",
+            ));
         }
-        let entries = super::jar_archive::metadata(&bytes)?;
-        let meta = parse_entries(&entries)?;
         ensure()?;
-        let count = meta.props.len();
-        let entries = entries.into_iter().map(|(name, _)| name).collect();
         self.snapshots.retain(|_, snapshots| {
             !snapshots.is_empty()
         });
@@ -526,111 +1078,331 @@ impl State {
                 "Eight project snapshots are already retained; reload before importing another project.",
             ));
         }
-        if matches!(
-            selected.group.as_str(),
-            "org.springframework.boot" | "org.springframework.cloud"
-        ) && !self.version_scopes.contains_key(&root)
+        let has_official = parsed.iter().any(|(selected, _, _, _, _)| {
+            matches!(
+                selected.group.as_str(),
+                "org.springframework.boot" | "org.springframework.cloud"
+            )
+        });
+        if has_official
+            && !self.version_scopes.contains_key(&root)
             && self.version_scopes.len() >= 8
         {
             return Err(invalid(
                 "Eight version source scopes are retained; reload before importing another project.",
             ));
         }
+        let incoming_keys: BTreeSet<(String, String)> = parsed
+            .iter()
+            .map(|(dep, _, _, _, _)| (dep.group.clone(), dep.artifact.clone()))
+            .collect();
         let retained = self.snapshots.entry(root.clone()).or_default();
-        let other = retained
+        let other: Vec<Snapshot> = retained
             .iter()
             .filter(|snapshot| {
-                snapshot.dep.group != selected.group || snapshot.dep.artifact != selected.artifact
+                !incoming_keys.contains(&(snapshot.dep.group.clone(), snapshot.dep.artifact.clone()))
             })
-            .collect::<Vec<_>>();
-        if other.len() >= 16
-            || other.iter().map(|s| s.meta.props.len()).sum::<usize>() + meta.props.len() > 32768
+            .cloned()
+            .collect();
+        let total_props = other.iter().map(|s| s.meta.props.len()).sum::<usize>()
+            + parsed.iter().map(|(_, _, _, m, _)| m.props.len()).sum::<usize>();
+        if other.len() + parsed.len() > MAX_SNAPSHOTS_PER_PROJECT
+            || total_props > MAX_TOTAL_PROPS
         {
             return Err(invalid(
                 "Selected artifact metadata snapshot budget exceeded.",
             ));
         }
-        let incoming: BTreeMap<String, &spring_text::metadata::Prop> = meta
-            .props
-            .iter()
-            .map(|prop| (canonical(&prop.name), prop))
-            .collect();
-        let incoming_hints: BTreeMap<String, &Vec<String>> = meta
-            .hints
-            .iter()
-            .map(|(name, values)| (canonical(name), values))
-            .collect();
-        for snapshot in other {
-            if snapshot
-                .meta
-                .props
-                .iter()
-                .any(|old| incoming.get(&canonical(&old.name)).is_some_and(|new| **new != *old))
-                || snapshot.meta.hints.iter().any(|(old, values)| {
-                    incoming_hints
-                        .get(&canonical(old))
-                        .is_some_and(|new| *new != values)
-                })
-            {
+        for i in 0..parsed.len() {
+            if prop_conflicts(&other, &parsed[i].3) {
                 return Err(invalid(
                     "Selected artifact metadata conflicts with a retained snapshot; no new facts installed.",
                 ));
             }
+            for j in (i + 1)..parsed.len() {
+                let probe = Snapshot {
+                    pom: String::new(),
+                    pom_digest: String::new(),
+                    jar: String::new(),
+                    hash: String::new(),
+                    dep: parsed[i].0.clone(),
+                    meta: parsed[i].3.clone(),
+                    entries: Vec::new(),
+                    version_sources: Vec::new(),
+                };
+                if prop_conflicts(&[probe], &parsed[j].3) {
+                    return Err(invalid(
+                        "Selected artifact metadata conflicts with another selected artifact; no new facts installed.",
+                    ));
+                }
+            }
         }
         retained.retain(|snapshot| {
-            snapshot.dep.group != selected.group || snapshot.dep.artifact != selected.artifact
+            !incoming_keys.contains(&(snapshot.dep.group.clone(), snapshot.dep.artifact.clone()))
         });
-        if matches!(
-            selected.group.as_str(),
-            "org.springframework.boot" | "org.springframework.cloud"
-        ) {
+        let loaded_count = parsed.len();
+        let loaded_props: usize = parsed.iter().map(|(_, _, _, m, _)| m.props.len()).sum();
+        let last_gav = parsed
+            .last()
+            .map_or(String::new(), |(dep, _, _, _, _)| dep.gav());
+        for (selected, jar, hash, meta, entries) in parsed {
+            retained.push(Snapshot {
+                pom: pom.clone(),
+                pom_digest: pom_digest.clone(),
+                jar,
+                hash,
+                dep: selected,
+                meta,
+                entries,
+                version_sources: catalog_sources.clone(),
+            });
+        }
+        if has_official {
             self.version_scopes.insert(
                 root,
                 (
-                    pom.clone(),
-                    pom_digest.clone(),
-                    catalog_sources.clone(),
+                    pom,
+                    pom_digest,
+                    catalog_sources,
                 ),
             );
         }
-        retained.push(Snapshot {
-            pom,
-            pom_digest,
-            jar,
-            hash: format!("{:x}", Sha256::digest(&bytes)),
-            dep: selected,
-            meta,
-            entries,
-            version_sources: catalog_sources,
-        });
+        let message = if loaded_count == 1 {
+            format!("Loaded {loaded_props} properties from {last_gav}.")
+        } else {
+            format!("Loaded {loaded_props} properties from {loaded_count} dependencies.")
+        };
         host::notify(
             openidea_plugin::NotificationLevel::Info,
             "Spring Boot JAR metadata",
-            &format!(
-                "Loaded {count} properties from {artifact}.", artifact = retained.last().map_or(String::new(), |s| s.dep.gav())
-            ),
+            &message,
         );
         Ok(None)
     }
+    pub fn auto_load(&mut self, deadline: Instant) {
+        self.auto_load_at(CACHE, gradle::CACHE, deadline);
+    }
+    pub fn auto_load_at(
+        &mut self,
+        maven_cache: &str,
+        gradle_cache: &str,
+        deadline: Instant,
+    ) {
+        if !host::setting_bool("springBoot.autoLoadDependencyMetadata").unwrap_or(true) {
+            return;
+        }
+        let projects = host::projects().unwrap_or_default();
+        for project in projects.into_iter().take(8) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let Ok(root) = project.root() else {
+                continue;
+            };
+            if root.len() > 4096 || root.chars().any(char::is_control) {
+                continue;
+            }
+            let Ok((pom, source, gradle_build)) = read_root_build_file(&project, &root) else {
+                continue;
+            };
+            let pom_digest = format!("{:x}", Sha256::digest(source.as_bytes()));
+            if self.snapshots.get(&root).is_some_and(|snapshots| {
+                snapshots
+                    .iter()
+                    .any(|snapshot| snapshot.pom_digest != pom_digest)
+            }) {
+                self.snapshots.remove(&root);
+            }
+            if self
+                .version_scopes
+                .get(&root)
+                .is_some_and(|(_, digest, _)| *digest != pom_digest)
+            {
+                self.version_scopes.remove(&root);
+            }
+            if self.snapshots.get(&root).is_some_and(|snapshots| {
+                !snapshots.is_empty()
+                    && snapshots
+                        .iter()
+                        .all(|snapshot| snapshot.pom_digest == pom_digest)
+            }) {
+                continue;
+            }
+            if self
+                .auto_checked
+                .get(&root)
+                .is_some_and(|known| known == &pom_digest)
+            {
+                continue;
+            }
+            let ide_deps = ide_dependencies(&project);
+            if !is_spring_project(&source, &ide_deps) {
+                self.record_auto_checked(root, pom_digest);
+                continue;
+            }
+            let cache = if gradle_build {
+                gradle_cache
+            } else {
+                maven_cache
+            };
+            let Ok((dependencies, catalog_sources)) =
+                resolve_candidates_with_ide(&source, gradle_build, cache, ide_deps)
+            else {
+                continue;
+            };
+            if dependencies.is_empty() {
+                self.record_auto_checked(root, pom_digest);
+                continue;
+            }
+            let mut ordered: Vec<(usize, Dependency)> =
+                dependencies.into_iter().enumerate().collect();
+            ordered.sort_by_key(|(idx, dep)| (auto_load_priority(dep, &source), *idx));
+            let mut loaded = Vec::new();
+            let mut total_props = 0usize;
+            let mut read_count = 0usize;
+            let mut bytes_read = 0usize;
+            let mut hit_budget = false;
+            for (_, dep) in ordered {
+                if Instant::now() >= deadline {
+                    hit_budget = true;
+                    break;
+                }
+                if read_count >= MAX_AUTO_READ_JARS || loaded.len() >= MAX_SNAPSHOTS_PER_PROJECT {
+                    hit_budget = true;
+                    break;
+                }
+                let jar = if gradle_build {
+                    match gradle::file(cache, &dep, ".jar") {
+                        Ok(Some(path)) => path,
+                        _ => continue,
+                    }
+                } else {
+                    dep.path(cache)
+                };
+                let Ok(before) = host::fs::stat(&jar) else {
+                    continue;
+                };
+                if before.kind != FileKind::File
+                    || before.size > super::jar_archive::MAX_ARCHIVE as u64
+                {
+                    continue;
+                }
+                if read_count >= MAX_AUTO_READ_JARS {
+                    hit_budget = true;
+                    break;
+                }
+                if bytes_read.saturating_add(before.size as usize) > MAX_AUTO_TOTAL_BYTES {
+                    hit_budget = true;
+                    break;
+                }
+                let Ok(bytes) = host::fs::read_bytes(&jar) else {
+                    continue;
+                };
+                read_count += 1;
+                bytes_read = bytes_read.saturating_add(bytes.len());
+                if host::fs::stat(&jar).ok().as_ref() != Some(&before)
+                    || bytes.len() as u64 != before.size
+                {
+                    continue;
+                }
+                let Ok(Some(entries)) = super::jar_archive::metadata_optional(&bytes) else {
+                    continue;
+                };
+                let Ok(meta) = parse_entries(&entries) else {
+                    continue;
+                };
+                if total_props.saturating_add(meta.props.len()) > MAX_TOTAL_PROPS {
+                    continue;
+                }
+                if prop_conflicts(&loaded, &meta) {
+                    continue;
+                }
+                total_props += meta.props.len();
+                let entries = entries.into_iter().map(|(name, _)| name).collect();
+                loaded.push(Snapshot {
+                    pom: pom.clone(),
+                    pom_digest: pom_digest.clone(),
+                    jar,
+                    hash: format!("{:x}", Sha256::digest(&bytes)),
+                    dep,
+                    meta,
+                    entries,
+                    version_sources: catalog_sources.clone(),
+                });
+            }
+            if project.read_file(&pom).ok().as_deref() != Some(source.as_str())
+                || host::project_of(&pom)
+                    .and_then(|p| p.root().ok())
+                    .as_deref()
+                    != Some(root.as_str())
+            {
+                continue;
+            }
+            if !loaded.is_empty() {
+                if !self.snapshots.contains_key(&root) && self.snapshots.len() >= 8 {
+                    continue;
+                }
+                let has_official = loaded.iter().any(|s| {
+                    matches!(
+                        s.dep.group.as_str(),
+                        "org.springframework.boot" | "org.springframework.cloud"
+                    )
+                });
+                self.snapshots.insert(root.clone(), loaded);
+                if !hit_budget
+                    && has_official
+                    && (self.version_scopes.contains_key(&root) || self.version_scopes.len() < 8)
+                {
+                    self.version_scopes.insert(
+                        root.clone(),
+                        (pom, pom_digest.clone(), catalog_sources),
+                    );
+                }
+            }
+            if !hit_budget {
+                self.record_auto_checked(root, pom_digest);
+            }
+        }
+    }
 }
+
+fn merge_prop(existing: &mut Prop, additional: Prop) {
+    if existing.ty.is_empty() && !additional.ty.is_empty() {
+        existing.ty = additional.ty;
+    }
+    if !additional.default.is_empty() {
+        existing.default = additional.default;
+    }
+    if !additional.description.is_empty() {
+        existing.description = additional.description;
+    }
+    match (&mut existing.deprecated, additional.deprecated) {
+        (None, dep) => existing.deprecated = dep,
+        (Some(_), None) => {}
+        (Some(current), Some(incoming)) => {
+            current.removed |= incoming.removed;
+            if !incoming.replacement.is_empty() {
+                current.replacement = incoming.replacement;
+            }
+        }
+    }
+}
+
 fn parse_entries(entries: &[(String, String)]) -> Result<Meta, Error> {
     if entries.is_empty()
         || entries.len() > 2
         || entries.iter().any(|(name, text)| {
-            !matches!(
-                name.as_str(),
-                "META-INF/spring-configuration-metadata.json"
-                    | "META-INF/additional-spring-configuration-metadata.json"
-            ) || text.len() > 512 * 1024
+            !matches!(name.as_str(), MAIN_META | EXTRA_META) || text.len() > 512 * 1024
         })
         || entries.iter().map(|(_, text)| text.len()).sum::<usize>() > 768 * 1024
     {
         return Err(invalid("Metadata document budget exceeded."));
     }
-    let mut result = Meta::default();
-    let mut names = BTreeSet::new();
-    let mut hint_names = BTreeSet::new();
-    for (_, text) in entries {
+    let mut ordered: Vec<&(String, String)> = entries.iter().collect();
+    ordered.sort_by_key(|(name, _)| name == EXTRA_META);
+    let mut props: BTreeMap<String, Prop> = BTreeMap::new();
+    let mut hints: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+    for (_, text) in ordered {
         let mut document_names = BTreeSet::new();
         let mut document_hints = BTreeSet::new();
         let v: serde_json::Value =
@@ -649,10 +1421,10 @@ fn parse_entries(entries: &[(String, String)]) -> Result<Meta, Error> {
                         || p.get("name").and_then(|n| n.as_str()).is_none()
                         || ["type", "description"]
                             .iter()
-                            .any(|key| p.get(key).is_some_and(|v| !v.is_string()))
+                            .any(|key| p.get(key).is_some_and(|v| !v.is_string() && !v.is_null()))
                         || p.get("deprecation")
                             .is_some_and(|v| !v.is_object() && !v.is_null())
-                        || p.get("deprecated").is_some_and(|v| !v.is_boolean())
+                        || p.get("deprecated").is_some_and(|v| !v.is_boolean() && !v.is_null())
                 })
             })
         {
@@ -675,19 +1447,13 @@ fn parse_entries(entries: &[(String, String)]) -> Result<Meta, Error> {
             {
                 return Err(invalid("Ambiguous or unsupported metadata property names."));
             }
-            if !names.insert(canonical(&p.name)) {
-                if result
-                    .props
-                    .iter()
-                    .any(|old| canonical(&old.name) == canonical(&p.name) && old == &p)
-                {
-                    continue;
+            let key = canonical(&p.name);
+            match props.get_mut(&key) {
+                Some(existing) => merge_prop(existing, p),
+                None => {
+                    props.insert(key, p);
                 }
-                return Err(invalid(
-                    "The main/additional metadata documents disagree on a property.",
-                ));
             }
-            result.props.push(p);
         }
         for (name, values) in m.hints {
             if canonical(&name).is_empty()
@@ -703,28 +1469,21 @@ fn parse_entries(entries: &[(String, String)]) -> Result<Meta, Error> {
             {
                 return Err(invalid("Ambiguous or oversized metadata hints."));
             }
-            if !hint_names.insert(canonical(&name)) {
-                if result.hints.iter().any(|(old, old_values)| {
-                    canonical(old) == canonical(&name) && old_values == &values
-                }) {
-                    continue;
-                }
-                return Err(invalid(
-                    "The main/additional metadata documents disagree on a hint.",
-                ));
-            }
-            result.hints.push((name, values));
+            let key = canonical(&name);
+            hints.insert(key, (name, values));
         }
-        if result.props.len() > 4096 || result.hints.len() > 1024 {
+        if props.len() > 4096 || hints.len() > 1024 {
             return Err(invalid("Configuration metadata record limit exceeded."));
         }
     }
-    if result.props.is_empty() {
+    let props: Vec<Prop> = props.into_values().collect();
+    let hints: Vec<(String, Vec<String>)> = hints.into_values().collect();
+    if props.is_empty() {
         return Err(invalid(
             "The selected metadata contains no supported properties.",
         ));
     }
-    Ok(result)
+    Ok(Meta { props, hints })
 }
 
 fn gradle_denied() -> Result<Option<String>, Error> {
@@ -999,7 +1758,7 @@ mod tests {
         assert!(h.requests().is_empty() && h.process_runs().is_empty());
     }
     #[test]
-    fn identical_generated_and_additional_records_deduplicate_but_conflicts_remain_errors() {
+    fn identical_generated_and_additional_records_deduplicate_and_main_type_wins() {
         let entries = vec![
             (
                 "META-INF/spring-configuration-metadata.json".into(),
@@ -1013,9 +1772,11 @@ mod tests {
         let parsed = parse_entries(&entries).unwrap();
         assert_eq!(parsed.props.len(), 1);
         assert_eq!(parsed.hints.len(), 1);
-        let mut conflict = entries;
-        conflict[1].1 = JSON.replace("java.lang.Boolean", "java.lang.String");
-        assert!(parse_entries(&conflict).is_err());
+        let mut differing = entries;
+        differing[1].1 = JSON.replace("java.lang.Boolean", "java.lang.String");
+        let merged = parse_entries(&differing).unwrap();
+        assert_eq!(merged.props.len(), 1);
+        assert_eq!(merged.props[0].ty, "Boolean");
     }
     #[test]
     fn commented_pom_selects_only_live_literal_dependency() {
@@ -1563,5 +2324,769 @@ mod tests {
         assert!(State::default().import_at(&denied.invocation(), "/gradle").unwrap().is_none());
         let notes = denied.notifications();
         assert!(notes.iter().any(|n| n.body == "Reading Gradle JAR metadata needs the fs.read:~/.gradle/caches/modules-2/files-2.1 permission. Allow it in Settings › Plugins › Spring Boot Tools."));
+    }
+
+    #[test]
+    fn mybatis_main_and_additional_metadata_merge_deprecation_and_preserve_properties() {
+        let main = r#"{
+            "properties": [
+                {"name": "mybatis.mapper-locations", "type": "java.lang.String[]", "description": "Location of MyBatis xml config files."},
+                {"name": "mybatis.type-aliases-package", "type": "java.lang.String", "description": "Packages to search for type aliases."},
+                {"name": "mybatis.configuration.default-scripting-language", "type": "java.lang.Class<? extends org.apache.ibatis.scripting.LanguageDriver>", "defaultValue": "org.apache.ibatis.scripting.xmltags.XMLLanguageDriver", "description": "A default LanguageDriver class.", "deprecated": true},
+                {"name": "mybatis.scripting-language-driver.velocity.userdirective", "type": "java.lang.String", "description": "Velocity user directive.", "deprecated": true}
+            ]
+        }"#;
+        let additional = r#"{
+            "properties": [
+                {"name": "mybatis.configuration.default-scripting-language", "type": "java.lang.Class<? extends org.apache.ibatis.scripting.LanguageDriver>", "defaultValue": "org.apache.ibatis.scripting.xmltags.XMLLanguageDriver", "description": "A default LanguageDriver class.", "deprecation": {"reason": "Custom driver issue.", "replacement": "mybatis.default-scripting-language-driver"}},
+                {"name": "mybatis.scripting-language-driver.velocity.userdirective", "deprecation": {"level": "error", "reason": "Deprecated since Velocity 2.x.", "replacement": "mybatis.scripting-language-driver.velocity.velocity-settings.runtime.custom_directives"}},
+                {"name": "mybatis.mapper-default-scope", "type": "java.lang.String", "defaultValue": "", "description": "A default scope for mapper bean."}
+            ]
+        }"#;
+        let entries = vec![
+            (
+                "META-INF/spring-configuration-metadata.json".into(),
+                main.into(),
+            ),
+            (
+                "META-INF/additional-spring-configuration-metadata.json".into(),
+                additional.into(),
+            ),
+        ];
+        let parsed = parse_entries(&entries).unwrap();
+        let catalog = {
+            let mut c = Catalog::default();
+            c.add(&parsed);
+            c
+        };
+        let lookup = spring_text::metadata::Lookup(vec![&catalog]);
+        assert!(lookup.prop("mybatis.mapper-locations").is_some());
+        assert!(lookup.prop("mybatis.type-aliases-package").is_some());
+        assert!(lookup.prop("mybatis.mapper-default-scope").is_some());
+        let dsl = lookup
+            .prop("mybatis.configuration.default-scripting-language")
+            .unwrap();
+        assert_eq!(
+            dsl.deprecated,
+            Some(spring_text::metadata::Deprecation {
+                removed: false,
+                replacement: "mybatis.default-scripting-language-driver".into(),
+            })
+        );
+        let vel = lookup
+            .prop("mybatis.scripting-language-driver.velocity.userdirective")
+            .unwrap();
+        assert_eq!(vel.ty, "String");
+        assert_eq!(
+            vel.deprecated,
+            Some(spring_text::metadata::Deprecation {
+                removed: true,
+                replacement:
+                    "mybatis.scripting-language-driver.velocity.velocity-settings.runtime.custom_directives"
+                        .into(),
+            })
+        );
+
+        let h = setup();
+        let bytes = super::super::jar_archive::fixture(&[
+            (
+                "META-INF/spring-configuration-metadata.json",
+                main.as_bytes(),
+                8,
+            ),
+            (
+                "META-INF/additional-spring-configuration-metadata.json",
+                additional.as_bytes(),
+                8,
+            ),
+        ]);
+        host::fs::write_bytes(PATH, &bytes).unwrap();
+        answer(&h, true);
+        let mut state = State::default();
+        state.import_at(&h.invocation(), "/m2").unwrap();
+        let loaded = state.catalog("/project/application.properties");
+        assert!(
+            spring_text::metadata::Lookup(vec![&loaded])
+                .prop("mybatis.mapper-locations")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn spring_boot_main_and_additional_metadata_disagreements_merge_leniently() {
+        let main = r#"{
+            "properties": [
+                {"name": "server.compression.enabled", "type": "boolean", "defaultValue": false, "description": "Compiled compression flag."},
+                {"name": "server.connection-timeout", "type": "java.time.Duration", "defaultValue": 30000, "description": "Generic timeout.", "deprecated": true},
+                {"name": "server.port", "type": "java.lang.Integer", "defaultValue": 8080, "description": "Old port desc."},
+                {"name": "app.nullable", "type": null, "description": null, "deprecated": null}
+            ],
+            "hints": [
+                {"name": "server.mode", "values": [{"value": "auto"}, {"value": "manual"}]}
+            ]
+        }"#;
+        let additional = r#"{
+            "properties": [
+                {"name": "server.compression.enabled", "description": "Whether response compression is enabled.", "defaultValue": false},
+                {"name": "server.connection-timeout", "type": "java.lang.Integer", "deprecation": {"level": "error", "reason": "Use server specific properties instead."}},
+                {"name": "server.port", "type": "java.lang.Integer", "defaultValue": 8081, "description": "Updated port desc."},
+                {"name": "app.extra", "type": "java.lang.String", "description": "Extra key."}
+            ],
+            "hints": [
+                {"name": "server.mode", "values": [{"value": "auto"}, {"value": "custom"}]}
+            ]
+        }"#;
+        let entries = vec![
+            (
+                "META-INF/additional-spring-configuration-metadata.json".into(),
+                additional.into(),
+            ),
+            (
+                "META-INF/spring-configuration-metadata.json".into(),
+                main.into(),
+            ),
+        ];
+        let parsed = parse_entries(&entries).unwrap();
+        let mut catalog = Catalog::default();
+        catalog.add(&parsed);
+        let lookup = spring_text::metadata::Lookup(vec![&catalog]);
+        let compression = lookup.prop("server.compression.enabled").unwrap();
+        assert_eq!(compression.ty, "boolean");
+        assert_eq!(compression.default, "false");
+        assert_eq!(
+            compression.description,
+            "Whether response compression is enabled"
+        );
+        let timeout = lookup.prop("server.connection-timeout").unwrap();
+        assert_eq!(timeout.ty, "Duration");
+        assert_eq!(timeout.default, "30000");
+        assert_eq!(timeout.description, "Generic timeout");
+        assert_eq!(
+            timeout.deprecated,
+            Some(spring_text::metadata::Deprecation {
+                removed: true,
+                replacement: String::new(),
+            })
+        );
+        let port = lookup.prop("server.port").unwrap();
+        assert_eq!(port.default, "8081");
+        assert_eq!(port.description, "Updated port desc");
+        assert!(lookup.prop("app.nullable").is_some());
+        assert!(lookup.prop("app.extra").is_some());
+        assert_eq!(lookup.values("server.mode"), ["auto", "custom"]);
+
+        let bad_additional = vec![
+            (
+                "META-INF/spring-configuration-metadata.json".into(),
+                r#"{"properties":[{"name":"server.port","type":"java.lang.Integer"}]}"#.into(),
+            ),
+            (
+                "META-INF/additional-spring-configuration-metadata.json".into(),
+                r#"{"properties":[{"name":"server.port","defaultValue":"line\nbreak"}]}"#.into(),
+            ),
+        ];
+        assert!(parse_entries(&bad_additional).is_err());
+        let intra_dup = vec![(
+            "META-INF/additional-spring-configuration-metadata.json".into(),
+            r#"{"properties":[{"name":"app.a-b"},{"name":"app.a_b"}]}"#.into(),
+        )];
+        assert!(parse_entries(&intra_dup).is_err());
+    }
+
+    #[test]
+    fn starter_pom_and_ide_build_graph_discover_transitive_autoconfigure_jar() {
+        let h = setup();
+        let pom = "<project><parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>2.6.13</version></parent><dependencies><dependency><groupId>org.mybatis.spring.boot</groupId><artifactId>mybatis-spring-boot-starter</artifactId><version>2.2.2</version></dependency></dependencies></project>";
+        h.add_file("pom.xml", pom);
+        h.add_external_file(
+            "/m2/org/mybatis/spring/boot/mybatis-spring-boot-starter/2.2.2/mybatis-spring-boot-starter-2.2.2.pom",
+            "<project><parent><groupId>org.mybatis.spring.boot</groupId><artifactId>mybatis-spring-boot</artifactId><version>2.2.2</version></parent><artifactId>mybatis-spring-boot-starter</artifactId><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter</artifactId></dependency><dependency><groupId>org.mybatis.spring.boot</groupId><artifactId>mybatis-spring-boot-autoconfigure</artifactId></dependency></dependencies></project>",
+        );
+        h.add_external_file(
+            "/m2/org/mybatis/spring/boot/mybatis-spring-boot/2.2.2/mybatis-spring-boot-2.2.2.pom",
+            "<project><groupId>org.mybatis.spring.boot</groupId><artifactId>mybatis-spring-boot</artifactId><version>2.2.2</version><dependencyManagement><dependencies><dependency><groupId>org.mybatis.spring.boot</groupId><artifactId>mybatis-spring-boot-autoconfigure</artifactId><version>${project.version}</version></dependency></dependencies></dependencyManagement></project>",
+        );
+        let starter_jar = "/m2/org/mybatis/spring/boot/mybatis-spring-boot-starter/2.2.2/mybatis-spring-boot-starter-2.2.2.jar";
+        let auto_jar = "/m2/org/mybatis/spring/boot/mybatis-spring-boot-autoconfigure/2.2.2/mybatis-spring-boot-autoconfigure-2.2.2.jar";
+        h.add_external_file(starter_jar, "");
+        host::fs::write_bytes(
+            starter_jar,
+            &super::super::jar_archive::fixture(&[("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\n", 0)]),
+        )
+        .unwrap();
+        h.add_external_file(auto_jar, "");
+        let mybatis_json = r#"{"properties":[{"name":"mybatis.mapper-locations","type":"java.lang.String[]"},{"name":"mybatis.type-aliases-package","type":"java.lang.String"}]}"#;
+        host::fs::write_bytes(
+            auto_jar,
+            &super::super::jar_archive::fixture(&[(
+                "META-INF/spring-configuration-metadata.json",
+                mybatis_json.as_bytes(),
+                8,
+            )]),
+        )
+        .unwrap();
+        let mut state = State::default();
+        h.answer_next_prompt(Some(&["1"]));
+        h.answer_next_prompt(Some(&["ok"]));
+        state.import_at(&h.invocation(), "/m2").unwrap();
+        let catalog = state.catalog("/project/application.properties");
+        assert!(
+            spring_text::metadata::Lookup(vec![&catalog])
+                .prop("mybatis.mapper-locations")
+                .is_some()
+        );
+
+        let gh = MockHost::install().with_capabilities(&[
+            "project.read",
+            "build.read",
+            "fs.write:/gradle",
+            "fs.read:/gradle",
+            "editor.read",
+        ]);
+        gh.add_file(
+            "build.gradle",
+            "plugins { id 'org.springframework.boot' version '3.3.5' }\ndependencies { implementation 'org.mybatis.spring.boot:mybatis-spring-boot-starter:3.0.4' }\n",
+        );
+        gh.set_build_dependencies(vec![
+            openidea_plugin::DependencyNode {
+                group: String::new(),
+                artifact: ":".into(),
+                version: String::new(),
+                scope: String::new(),
+                status: openidea_plugin::DependencyStatus::Resolved,
+                requested_version: None,
+                parent: None,
+            },
+            openidea_plugin::DependencyNode {
+                group: "org.mybatis.spring.boot".into(),
+                artifact: "mybatis-spring-boot-starter".into(),
+                version: "3.0.4".into(),
+                scope: "runtimeClasspath".into(),
+                status: openidea_plugin::DependencyStatus::Resolved,
+                requested_version: None,
+                parent: Some(0),
+            },
+            openidea_plugin::DependencyNode {
+                group: "org.mybatis.spring.boot".into(),
+                artifact: "mybatis-spring-boot-autoconfigure".into(),
+                version: "3.0.4".into(),
+                scope: "runtimeClasspath".into(),
+                status: openidea_plugin::DependencyStatus::Resolved,
+                requested_version: None,
+                parent: Some(1),
+            },
+        ]);
+        let g_jar = "/gradle/org.mybatis.spring.boot/mybatis-spring-boot-autoconfigure/3.0.4/abcd/mybatis-spring-boot-autoconfigure-3.0.4.jar";
+        gh.add_external_file(g_jar, "");
+        host::fs::write_bytes(
+            g_jar,
+            &super::super::jar_archive::fixture(&[(
+                "META-INF/spring-configuration-metadata.json",
+                mybatis_json.as_bytes(),
+                8,
+            )]),
+        )
+        .unwrap();
+        let mut gstate = State::default();
+        gh.answer_next_prompt(Some(&["1"]));
+        gh.answer_next_prompt(Some(&["ok"]));
+        gstate.import_at(&gh.invocation(), "/gradle").unwrap();
+        let gcat = gstate.catalog("/project/application.properties");
+        assert!(
+            spring_text::metadata::Lookup(vec![&gcat])
+                .prop("mybatis.type-aliases-package")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn multi_jar_selection_loads_multiple_dependencies_in_one_command() {
+        let h = setup();
+        h.add_file(
+            "pom.xml",
+            "<project><dependencies><dependency><groupId>org.example</groupId><artifactId>starter</artifactId><version>1.0.0</version></dependency><dependency><groupId>org.example</groupId><artifactId>alpha</artifactId><version>1.0.0</version></dependency><dependency><groupId>org.example</groupId><artifactId>beta</artifactId><version>1.0.0</version></dependency></dependencies></project>",
+        );
+        let starter = "/m2/org/example/starter/1.0.0/starter-1.0.0.jar";
+        let alpha = "/m2/org/example/alpha/1.0.0/alpha-1.0.0.jar";
+        let beta = "/m2/org/example/beta/1.0.0/beta-1.0.0.jar";
+        h.add_external_file(starter, "");
+        host::fs::write_bytes(
+            starter,
+            &super::super::jar_archive::fixture(&[("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\n", 0)]),
+        )
+        .unwrap();
+        h.add_external_file(alpha, "");
+        host::fs::write_bytes(
+            alpha,
+            &super::super::jar_archive::fixture(&[(
+                "META-INF/spring-configuration-metadata.json",
+                br#"{"properties":[{"name":"alpha.enabled","type":"java.lang.Boolean"}]}"#,
+                8,
+            )]),
+        )
+        .unwrap();
+        h.add_external_file(beta, "");
+        host::fs::write_bytes(
+            beta,
+            &super::super::jar_archive::fixture(&[(
+                "META-INF/spring-configuration-metadata.json",
+                br#"{"properties":[{"name":"beta.name","type":"java.lang.String"}]}"#,
+                8,
+            )]),
+        )
+        .unwrap();
+        let mut state = State::default();
+        h.answer_next_prompt(Some(&["0", "1", "2"]));
+        h.answer_next_prompt(Some(&["ok"]));
+        state.import_at(&h.invocation(), "/m2").unwrap();
+        let catalog = state.catalog("/project/application.properties");
+        let lookup = spring_text::metadata::Lookup(vec![&catalog]);
+        assert!(lookup.prop("alpha.enabled").is_some());
+        assert!(lookup.prop("beta.name").is_some());
+        let notes = h.notifications();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.body == "Loaded 2 properties from 2 dependencies.")
+        );
+
+        host::fs::write_bytes(beta, b"invalid archive").unwrap();
+        h.answer_next_prompt(Some(&["0", "1", "2"]));
+        h.answer_next_prompt(Some(&["ok"]));
+        assert!(state.import_at(&h.invocation(), "/m2").is_err());
+        let preserved = state.catalog("/project/application.properties");
+        assert!(
+            spring_text::metadata::Lookup(vec![&preserved])
+                .prop("alpha.enabled")
+                .is_some()
+        );
+        assert!(
+            spring_text::metadata::Lookup(vec![&preserved])
+                .prop("beta.name")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn auto_load_reads_cached_dependencies_on_open_and_reloads_when_pom_changes() {
+        let h = MockHost::install().with_capabilities(&[
+            "project.read",
+            "fs.write:/m2",
+            "fs.read:/m2",
+            "editor.read",
+            "events",
+        ]);
+        let pom_v1 = "<project><parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>2.6.13</version></parent><dependencies><dependency><groupId>org.mybatis.spring.boot</groupId><artifactId>mybatis-spring-boot-starter</artifactId><version>2.2.2</version></dependency></dependencies></project>";
+        h.add_file("pom.xml", pom_v1);
+        h.add_external_file(
+            "/m2/org/mybatis/spring/boot/mybatis-spring-boot-starter/2.2.2/mybatis-spring-boot-starter-2.2.2.pom",
+            "<project><parent><groupId>org.mybatis.spring.boot</groupId><artifactId>mybatis-spring-boot</artifactId><version>2.2.2</version></parent><artifactId>mybatis-spring-boot-starter</artifactId><dependencies><dependency><groupId>org.mybatis.spring.boot</groupId><artifactId>mybatis-spring-boot-autoconfigure</artifactId></dependency></dependencies></project>",
+        );
+        h.add_external_file(
+            "/m2/org/mybatis/spring/boot/mybatis-spring-boot/2.2.2/mybatis-spring-boot-2.2.2.pom",
+            "<project><groupId>org.mybatis.spring.boot</groupId><artifactId>mybatis-spring-boot</artifactId><version>2.2.2</version><dependencyManagement><dependencies><dependency><groupId>org.mybatis.spring.boot</groupId><artifactId>mybatis-spring-boot-autoconfigure</artifactId><version>${project.version}</version></dependency></dependencies></dependencyManagement></project>",
+        );
+        h.add_external_file(
+            "/m2/org/springframework/boot/spring-boot-starter-parent/2.6.13/spring-boot-starter-parent-2.6.13.pom",
+            "<project><parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-dependencies</artifactId><version>2.6.13</version></parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>2.6.13</version></project>",
+        );
+        h.add_external_file(
+            "/m2/org/springframework/boot/spring-boot-dependencies/2.6.13/spring-boot-dependencies-2.6.13.pom",
+            "<project><groupId>org.springframework.boot</groupId><artifactId>spring-boot-dependencies</artifactId><version>2.6.13</version><dependencyManagement><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-autoconfigure</artifactId><version>${project.version}</version></dependency></dependencies></dependencyManagement></project>",
+        );
+        let mybatis_jar = "/m2/org/mybatis/spring/boot/mybatis-spring-boot-autoconfigure/2.2.2/mybatis-spring-boot-autoconfigure-2.2.2.jar";
+        h.add_external_file(mybatis_jar, "");
+        let mybatis_main = r#"{"properties":[{"name":"mybatis.mapper-locations","type":"java.lang.String[]"},{"name":"mybatis.configuration.default-scripting-language","type":"java.lang.String","deprecated":true}]}"#;
+        let mybatis_extra = r#"{"properties":[{"name":"mybatis.configuration.default-scripting-language","deprecation":{"replacement":"mybatis.default-scripting-language-driver"}}]}"#;
+        host::fs::write_bytes(
+            mybatis_jar,
+            &super::super::jar_archive::fixture(&[
+                ("META-INF/spring-configuration-metadata.json", mybatis_main.as_bytes(), 8),
+                ("META-INF/additional-spring-configuration-metadata.json", mybatis_extra.as_bytes(), 8),
+            ]),
+        )
+        .unwrap();
+        let boot_jar = "/m2/org/springframework/boot/spring-boot-autoconfigure/2.6.13/spring-boot-autoconfigure-2.6.13.jar";
+        h.add_external_file(boot_jar, "");
+        let boot_main = r#"{"properties":[{"name":"server.connection-timeout","type":"java.time.Duration","deprecated":true}]}"#;
+        let boot_extra = r#"{"properties":[{"name":"server.connection-timeout","type":"java.time.Duration","deprecation":{"level":"error"}}]}"#;
+        host::fs::write_bytes(
+            boot_jar,
+            &super::super::jar_archive::fixture(&[
+                ("META-INF/spring-configuration-metadata.json", boot_main.as_bytes(), 8),
+                ("META-INF/additional-spring-configuration-metadata.json", boot_extra.as_bytes(), 8),
+            ]),
+        )
+        .unwrap();
+
+        let mut state = State::default();
+        state.auto_load_at("/m2", "/gradle", std::time::Instant::now() + std::time::Duration::from_secs(5));
+        assert!(h.notifications().is_empty());
+        let cat = state.catalog("/project/application.properties");
+        let lookup = spring_text::metadata::Lookup(vec![&cat]);
+        assert!(lookup.prop("mybatis.mapper-locations").is_some());
+        assert_eq!(
+            lookup
+                .prop("mybatis.configuration.default-scripting-language")
+                .unwrap()
+                .deprecated
+                .as_ref()
+                .map(|d| d.replacement.as_str()),
+            Some("mybatis.default-scripting-language-driver")
+        );
+        assert_eq!(
+            lookup
+                .prop("server.connection-timeout")
+                .unwrap()
+                .deprecated
+                .as_ref()
+                .map(|d| d.removed),
+            Some(true)
+        );
+        let mut tools = crate::BootTools {
+            jars: state,
+            ..Default::default()
+        };
+        tools.activate_live();
+        let props_doc = Document {
+            path: "/project/application.properties".into(),
+            language: "properties".into(),
+            version: 1,
+            text: "mybatis.".into(),
+        };
+        let items = openidea_plugin::providers::Providers::completion(
+            &mut tools,
+            &props_doc,
+            openidea_plugin::Position::new(0, 8),
+            None,
+        );
+        assert!(items.iter().any(|item| item.label == "mybatis.mapper-locations"));
+        assert!(
+            spring_text::metadata::Lookup(vec![&tools.jars.catalog("/project/application.properties")])
+                .prop("server.connection-timeout")
+                .is_some()
+        );
+
+        let mut state = tools.jars;
+        state.source_changed("/project/pom.xml", false);
+        assert!(
+            spring_text::metadata::Lookup(vec![&state.catalog("/project/application.properties")])
+                .prop("mybatis.mapper-locations")
+                .is_some()
+        );
+
+        h.add_file(
+            "pom.xml",
+            &pom_v1.replace("2.2.2", "2.2.3"),
+        );
+        h.add_external_file(
+            "/m2/org/mybatis/spring/boot/mybatis-spring-boot-starter/2.2.3/mybatis-spring-boot-starter-2.2.3.pom",
+            "<project><parent><groupId>org.mybatis.spring.boot</groupId><artifactId>mybatis-spring-boot</artifactId><version>2.2.3</version></parent><artifactId>mybatis-spring-boot-starter</artifactId><dependencies><dependency><groupId>org.mybatis.spring.boot</groupId><artifactId>mybatis-spring-boot-autoconfigure</artifactId></dependency></dependencies></project>",
+        );
+        h.add_external_file(
+            "/m2/org/mybatis/spring/boot/mybatis-spring-boot/2.2.3/mybatis-spring-boot-2.2.3.pom",
+            "<project><groupId>org.mybatis.spring.boot</groupId><artifactId>mybatis-spring-boot</artifactId><version>2.2.3</version><dependencyManagement><dependencies><dependency><groupId>org.mybatis.spring.boot</groupId><artifactId>mybatis-spring-boot-autoconfigure</artifactId><version>${project.version}</version></dependency></dependencies></dependencyManagement></project>",
+        );
+        let mybatis_jar_v2 = "/m2/org/mybatis/spring/boot/mybatis-spring-boot-autoconfigure/2.2.3/mybatis-spring-boot-autoconfigure-2.2.3.jar";
+        h.add_external_file(mybatis_jar_v2, "");
+        host::fs::write_bytes(
+            mybatis_jar_v2,
+            &super::super::jar_archive::fixture(&[(
+                "META-INF/spring-configuration-metadata.json",
+                br#"{"properties":[{"name":"mybatis.new-v2-key","type":"java.lang.String"}]}"#,
+                8,
+            )]),
+        )
+        .unwrap();
+        state.source_changed("/project/pom.xml", false);
+        assert!(
+            spring_text::metadata::Lookup(vec![&state.catalog("/project/application.properties")])
+                .prop("mybatis.mapper-locations")
+                .is_none()
+        );
+        state.auto_load_at("/m2", "/gradle", std::time::Instant::now() + std::time::Duration::from_secs(5));
+        let cat_v2 = state.catalog("/project/application.properties");
+        assert!(
+            spring_text::metadata::Lookup(vec![&cat_v2])
+                .prop("mybatis.new-v2-key")
+                .is_some()
+        );
+
+        let h_off = MockHost::install().with_capabilities(&[
+            "project.read",
+            "fs.write:/m2",
+            "fs.read:/m2",
+        ]);
+        h_off.add_file("pom.xml", pom_v1);
+        h_off.add_external_file(mybatis_jar, "");
+        host::fs::write_bytes(
+            mybatis_jar,
+            &super::super::jar_archive::fixture(&[
+                ("META-INF/spring-configuration-metadata.json", mybatis_main.as_bytes(), 8),
+                ("META-INF/additional-spring-configuration-metadata.json", mybatis_extra.as_bytes(), 8),
+            ]),
+        )
+        .unwrap();
+        h_off.set_setting("springBoot.autoLoadDependencyMetadata", "false");
+        let mut state_off = State::default();
+        state_off.auto_load_at("/m2", "/gradle", std::time::Instant::now() + std::time::Duration::from_secs(5));
+        assert!(
+            spring_text::metadata::Lookup(vec![&state_off.catalog("/project/application.properties")])
+                .prop("mybatis.mapper-locations")
+                .is_none()
+        );
+
+        let h_denied = MockHost::install().with_capabilities(&["project.read"]);
+        h_denied.add_file("pom.xml", pom_v1);
+        let mut state_denied = State::default();
+        state_denied.auto_load_at("/m2", "/gradle", std::time::Instant::now() + std::time::Duration::from_secs(5));
+        assert!(h_denied.notifications().is_empty());
+
+        let h_non_spring = MockHost::install().with_capabilities(&[
+            "project.read",
+            "fs.write:/m2",
+            "fs.read:/m2",
+        ]);
+        h_non_spring.add_file("pom.xml", POM);
+        let mut state_non_spring = State::default();
+        state_non_spring.auto_load_at("/m2", "/gradle", std::time::Instant::now() + std::time::Duration::from_secs(5));
+        assert!(
+            spring_text::metadata::Lookup(vec![&state_non_spring.catalog("/project/application.properties")])
+                .prop("custom.jar.feature")
+                .is_none()
+        );
+
+        assert!(
+            auto_load_priority(
+                &Dependency {
+                    group: "org.mybatis.spring.boot".into(),
+                    artifact: "mybatis-spring-boot-autoconfigure".into(),
+                    version: "2.2.2".into(),
+                    scope: "compile".into(),
+                },
+                pom_v1
+            ) < auto_load_priority(
+                &Dependency {
+                    group: "org.springframework.boot".into(),
+                    artifact: "spring-boot-autoconfigure".into(),
+                    version: "2.6.13".into(),
+                    scope: "compile".into(),
+                },
+                pom_v1
+            )
+        );
+        assert!(
+            auto_load_priority(
+                &Dependency {
+                    group: "org.springframework.boot".into(),
+                    artifact: "spring-boot-autoconfigure".into(),
+                    version: "2.6.13".into(),
+                    scope: "compile".into(),
+                },
+                pom_v1
+            ) < auto_load_priority(
+                &Dependency {
+                    group: "org.springframework.boot".into(),
+                    artifact: "spring-boot-starter-quartz".into(),
+                    version: "2.6.13".into(),
+                    scope: "compile".into(),
+                },
+                pom_v1
+            )
+        );
+        assert!(
+            auto_load_priority(
+                &Dependency {
+                    group: "org.springframework.boot".into(),
+                    artifact: "spring-boot-starter-quartz".into(),
+                    version: "2.6.13".into(),
+                    scope: "compile".into(),
+                },
+                pom_v1
+            ) < auto_load_priority(
+                &Dependency {
+                    group: "com.fasterxml.jackson.core".into(),
+                    artifact: "jackson-databind".into(),
+                    version: "2.13.4".into(),
+                    scope: "compile".into(),
+                },
+                pom_v1
+            )
+        );
+    }
+
+    #[test]
+    fn build_read_denied_degrades_gracefully_and_auto_load_works_with_ide_graph() {
+        let h = MockHost::install().with_capabilities(&[
+            "project.read",
+            "fs.write:/m2",
+            "fs.read:/m2",
+        ]);
+        h.add_file(
+            "pom.xml",
+            "<project><dependencies><dependency><groupId>org.mybatis.spring.boot</groupId><artifactId>mybatis-spring-boot-starter</artifactId><version>3.0.4</version></dependency></dependencies></project>",
+        );
+        h.add_external_file(
+            "/m2/org/mybatis/spring/boot/mybatis-spring-boot-starter/3.0.4/mybatis-spring-boot-starter-3.0.4.pom",
+            "<project><parent><groupId>org.mybatis.spring.boot</groupId><artifactId>mybatis-spring-boot</artifactId><version>3.0.4</version></parent><artifactId>mybatis-spring-boot-starter</artifactId><dependencies><dependency><groupId>org.mybatis.spring.boot</groupId><artifactId>mybatis-spring-boot-autoconfigure</artifactId></dependency></dependencies></project>",
+        );
+        h.add_external_file(
+            "/m2/org/mybatis/spring/boot/mybatis-spring-boot/3.0.4/mybatis-spring-boot-3.0.4.pom",
+            "<project><groupId>org.mybatis.spring.boot</groupId><artifactId>mybatis-spring-boot</artifactId><version>3.0.4</version><dependencyManagement><dependencies><dependency><groupId>org.mybatis.spring.boot</groupId><artifactId>mybatis-spring-boot-autoconfigure</artifactId><version>${project.version}</version></dependency></dependencies></dependencyManagement></project>",
+        );
+        h.set_build_dependencies(vec![
+            openidea_plugin::DependencyNode {
+                group: "app".into(),
+                artifact: "demo".into(),
+                version: "1.0.0".into(),
+                scope: String::new(),
+                status: openidea_plugin::DependencyStatus::Resolved,
+                requested_version: None,
+                parent: None,
+            },
+            openidea_plugin::DependencyNode {
+                group: "org.mybatis.spring.boot".into(),
+                artifact: "mybatis-spring-boot-autoconfigure".into(),
+                version: "3.0.4".into(),
+                scope: "compile".into(),
+                status: openidea_plugin::DependencyStatus::Resolved,
+                requested_version: None,
+                parent: Some(0),
+            },
+        ]);
+        let jar_path = "/m2/org/mybatis/spring/boot/mybatis-spring-boot-autoconfigure/3.0.4/mybatis-spring-boot-autoconfigure-3.0.4.jar";
+        h.add_external_file(jar_path, "");
+        host::fs::write_bytes(
+            jar_path,
+            &super::super::jar_archive::fixture(&[(
+                "META-INF/spring-configuration-metadata.json",
+                br#"{"properties":[{"name":"mybatis.mapper-locations","type":"java.lang.String[]"}]}"#,
+                8,
+            )]),
+        )
+        .unwrap();
+        let mut state = State::default();
+        state.auto_load_at(
+            "/m2",
+            "/gradle",
+            Instant::now() + std::time::Duration::from_secs(5),
+        );
+        let cat = state.catalog("/project/application.properties");
+        assert!(
+            spring_text::metadata::Lookup(vec![&cat])
+                .prop("mybatis.mapper-locations")
+                .is_some()
+        );
+        assert!(h.notifications().is_empty());
+
+        let gh = MockHost::install().with_capabilities(&[
+            "project.read",
+            "build.read",
+            "fs.write:/gradle",
+            "fs.read:/gradle",
+        ]);
+        gh.add_file(
+            "build.gradle",
+            "plugins { id 'org.springframework.boot' version '3.3.5' }\ndependencies { implementation 'org.mybatis.spring.boot:mybatis-spring-boot-starter:3.0.4' }\n",
+        );
+        gh.set_build_dependencies(vec![
+            openidea_plugin::DependencyNode {
+                group: String::new(),
+                artifact: ":".into(),
+                version: String::new(),
+                scope: String::new(),
+                status: openidea_plugin::DependencyStatus::Resolved,
+                requested_version: None,
+                parent: None,
+            },
+            openidea_plugin::DependencyNode {
+                group: "org.mybatis.spring.boot".into(),
+                artifact: "mybatis-spring-boot-autoconfigure".into(),
+                version: "3.0.4".into(),
+                scope: "runtimeClasspath".into(),
+                status: openidea_plugin::DependencyStatus::Resolved,
+                requested_version: None,
+                parent: Some(0),
+            },
+        ]);
+        let g_jar = "/gradle/org.mybatis.spring.boot/mybatis-spring-boot-autoconfigure/3.0.4/abcd/mybatis-spring-boot-autoconfigure-3.0.4.jar";
+        gh.add_external_file(g_jar, "");
+        host::fs::write_bytes(
+            g_jar,
+            &super::super::jar_archive::fixture(&[(
+                "META-INF/spring-configuration-metadata.json",
+                br#"{"properties":[{"name":"mybatis.type-aliases-package","type":"java.lang.String"}]}"#,
+                8,
+            )]),
+        )
+        .unwrap();
+        let mut gstate = State::default();
+        gstate.auto_load_at(
+            "/m2",
+            "/gradle",
+            Instant::now() + std::time::Duration::from_secs(5),
+        );
+        let gcat = gstate.catalog("/project/application.properties");
+        assert!(
+            spring_text::metadata::Lookup(vec![&gcat])
+                .prop("mybatis.type-aliases-package")
+                .is_some()
+        );
+        assert!(gh.notifications().is_empty());
+    }
+
+    #[test]
+    fn live_events_reload_metadata_when_root_pom_changes() {
+        let h = setup();
+        h.add_file("pom.xml", &POM.replace("org.example", "org.springframework.boot"));
+        let jar_v1 = "/m2/org/springframework/boot/config/1.2.3/config-1.2.3.jar";
+        h.add_external_file(jar_v1, "");
+        host::fs::write_bytes(
+            jar_v1,
+            &super::super::jar_archive::fixture(&[(
+                "META-INF/spring-configuration-metadata.json",
+                JSON.as_bytes(),
+                8,
+            )]),
+        )
+        .unwrap();
+        let mut tools = crate::BootTools::default();
+        tools.live_events_with(
+            &[openidea_plugin::Event::FileSaved("/project/pom.xml".into())],
+            "/m2",
+            "/gradle",
+        );
+        let cat_v1 = tools.jars.catalog("/project/application.properties");
+        assert!(
+            spring_text::metadata::Lookup(vec![&cat_v1])
+                .prop("custom.jar.feature")
+                .is_some()
+        );
+
+        h.add_file(
+            "pom.xml",
+            &POM.replace("org.example", "org.springframework.boot")
+                .replace("1.2.3", "1.2.4"),
+        );
+        let jar_v2 = "/m2/org/springframework/boot/config/1.2.4/config-1.2.4.jar";
+        h.add_external_file(jar_v2, "");
+        host::fs::write_bytes(
+            jar_v2,
+            &super::super::jar_archive::fixture(&[(
+                "META-INF/spring-configuration-metadata.json",
+                br#"{"properties":[{"name":"custom.jar.v2","type":"java.lang.Boolean"}]}"#,
+                8,
+            )]),
+        )
+        .unwrap();
+        tools.live_events_with(
+            &[openidea_plugin::Event::FileSaved("/project/pom.xml".into())],
+            "/m2",
+            "/gradle",
+        );
+        let cat_v2 = tools.jars.catalog("/project/application.properties");
+        let lookup = spring_text::metadata::Lookup(vec![&cat_v2]);
+        assert!(lookup.prop("custom.jar.feature").is_none());
+        assert!(lookup.prop("custom.jar.v2").is_some());
     }
 }

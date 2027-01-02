@@ -28,6 +28,9 @@ fn sig(b: &[u8], at: usize, s: &[u8]) -> bool {
     b.get(at..at + 4) == Some(s)
 }
 pub fn metadata(bytes: &[u8]) -> Result<Vec<(String, String)>, Error> {
+    metadata_optional(bytes)?.ok_or_else(bad)
+}
+pub fn metadata_optional(bytes: &[u8]) -> Result<Option<Vec<(String, String)>>, Error> {
     if bytes.len() < 22 || bytes.len() > MAX_ARCHIVE {
         return Err(bad());
     }
@@ -201,11 +204,14 @@ pub fn metadata(bytes: &[u8]) -> Result<Vec<(String, String)>, Error> {
     if spans.first().is_none_or(|s| s.0 != 0) || spans.windows(2).any(|w| w[0].1 > w[1].0) {
         return Err(bad());
     }
-    if at != eocd || out.is_empty() {
+    if at != eocd {
         return Err(bad());
     }
+    if out.is_empty() {
+        return Ok(None);
+    }
     out.sort_by_key(|(name, _)| name == EXTRA);
-    Ok(out)
+    Ok(Some(out))
 }
 
 #[cfg(test)]
@@ -330,5 +336,9 @@ mod tests {
         let result = metadata(include_bytes!("../tests/fixtures/config-metadata.zip")).unwrap();
         assert_eq!(result[0].0, MAIN);
         assert!(result[0].1.contains("fixture.independent"));
+        let no_meta = fixture(&[("other.class", b"not read", 8)]);
+        assert_eq!(metadata_optional(&no_meta).unwrap(), None);
+        assert!(metadata(&no_meta).is_err());
+        assert!(metadata_optional(&fixture(&[("../evil", b"x", 0)])).is_err());
     }
 }
